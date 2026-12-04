@@ -2,14 +2,18 @@
 // chips, the run summary line and the status bar. This is NOT write policy; the
 // engine remains the authority on what may run.
 
-export interface SummarySource {
-  statement: string;
+export interface ResultGridData {
   columns: string[];
   rows: unknown[][];
+  truncated?: boolean;
+  rowLimit?: number;
+}
+
+export interface SummarySource extends ResultGridData {
+  statement: string;
   rowsAffected: number | null;
   error: string | null;
-  // The stream hit the row cap: the row count is a lower bound.
-  truncated?: boolean;
+  earlierGrids?: ResultGridData[];
 }
 
 export interface RunSummary {
@@ -151,6 +155,38 @@ export function isRowChanging(sql: string): boolean {
   return ROW_CHANGING_VERBS.has(statementVerb(sql));
 }
 
+export function returnedRowCount(result: Pick<SummarySource, 'rows' | 'earlierGrids'>): number {
+  return result.rows.length + (result.earlierGrids ?? []).reduce((total, grid) => total + grid.rows.length, 0);
+}
+
+function hasGrid(result: SummarySource): boolean {
+  return result.columns.length > 0 || !!result.earlierGrids?.length;
+}
+
+interface ResultView<T> {
+  result: T;
+  statementIndex: number;
+  grid?: ResultGridData;
+  gridIndex?: number;
+}
+
+export function resultViews<T extends SummarySource>(results: T[]): ResultView<T>[] {
+  return results.flatMap((result, statementIndex) => {
+    if (!result.earlierGrids?.length) return [{ result, statementIndex }];
+
+    const grids = [...result.earlierGrids, result];
+    const views: ResultView<T>[] = grids.map((grid, index) => ({ result, statementIndex, grid, gridIndex: index + 1 }));
+    if (result.error) views.push({ result, statementIndex });
+    return views;
+  });
+}
+
+export function defaultResultViewIndex(results: SummarySource[]): number {
+  const statementIndex = pickDefaultResultIndex(results);
+  const failed = !!results[statementIndex]?.error;
+  return Math.max(0, resultViews(results).findIndex((view) => view.statementIndex === statementIndex && (!failed || !view.grid)));
+}
+
 export function summarizeResults(results: SummarySource[]): RunSummary {
   const summary: RunSummary = { statements: results.length, changedRows: 0, selectedRows: 0, errors: 0, hasWrite: false, hasQuery: false, changedLowerBound: false };
   for (const r of results) {
@@ -159,11 +195,11 @@ export function summarizeResults(results: SummarySource[]): RunSummary {
     } else if (isRowChanging(r.statement)) {
       // A write that also returns rows (RETURNING / OUTPUT) reports the streamed row count.
       summary.hasWrite = true;
-      summary.changedRows += r.rowsAffected ?? (r.columns.length > 0 ? r.rows.length : 0);
-      if (r.truncated) summary.changedLowerBound = true;
-    } else if (r.columns.length > 0) {
+      summary.changedRows += r.rowsAffected ?? returnedRowCount(r);
+      if (r.truncated || r.earlierGrids?.some((grid) => grid.truncated)) summary.changedLowerBound = true;
+    } else if (hasGrid(r)) {
       summary.hasQuery = true;
-      summary.selectedRows += r.rows.length;
+      summary.selectedRows += returnedRowCount(r);
     }
   }
   return summary;
@@ -178,12 +214,14 @@ export function formatRunSummary(s: RunSummary): string {
   return parts.join(' · ');
 }
 
-// Which result to show when a run finishes: the first failure, otherwise the last
-// result that is not transaction control (START TRANSACTION/COMMIT carry no data).
+// Prefer errors, then the latest statement that returned a grid (including an
+// empty grid), then meaningful completion messages.
 export function pickDefaultResultIndex(results: SummarySource[]): number {
   if (results.length === 0) return 0;
   const firstError = results.findIndex((r) => r.error);
   if (firstError >= 0) return firstError;
+  const lastGrid = results.findLastIndex(hasGrid);
+  if (lastGrid >= 0) return lastGrid;
   for (let i = results.length - 1; i >= 0; i -= 1) {
     if (!isTransactionControl(results[i].statement)) return i;
   }
@@ -191,13 +229,14 @@ export function pickDefaultResultIndex(results: SummarySource[]): number {
 }
 
 // Chip text, e.g. "2 UPDATE · 116행 변경", "3 SELECT · 1행", "1 START TRANSACTION".
-export function chipLabel(index: number, r: SummarySource): string {
+export function chipLabel(index: number, r: SummarySource, gridIndex?: number): string {
   const head = `${index + 1}`;
   const verb = statementVerb(r.statement);
   if (!verb) return head;
   const label = `${head} ${verb}`;
   if (r.error) return `${label} · 실패`;
-  if (isRowChanging(r.statement)) return `${label} · ${num(r.rowsAffected ?? (r.columns.length > 0 ? r.rows.length : 0))}행${r.truncated ? ' 이상' : ''} 변경`;
+  if (gridIndex !== undefined) return `${label} · 결과 ${gridIndex} · ${num(r.rows.length)}행`;
+  if (isRowChanging(r.statement)) return `${label} · ${num(r.rowsAffected ?? returnedRowCount(r))}행${r.truncated ? ' 이상' : ''} 변경`;
   if (r.columns.length > 0) return `${label} · ${num(r.rows.length)}행`;
   return isTransactionControl(r.statement) ? label : `${label} · 완료`;
 }

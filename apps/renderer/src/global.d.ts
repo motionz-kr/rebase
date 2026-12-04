@@ -14,6 +14,7 @@ export interface QueryStreamChunk {
   rowsAffected?: number;
   transactionState?: 'idle' | 'active' | 'failed' | 'lost' | 'lost_transaction';
   truncated?: boolean;
+  previousTruncated?: boolean;
   rowLimit?: number;
   code?: string;
   verb?: string;

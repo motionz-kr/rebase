@@ -93,6 +93,9 @@ describe('pickDefaultResultIndex', () => {
     expect(pickDefaultResultIndex(userRun)).toBe(2);
     expect(pickDefaultResultIndex([write('UPDATE t SET a=1', 3), write('COMMIT', 0)])).toBe(0);
   });
+  it('opens the latest result grid even when it is empty and a command follows it', () => {
+    expect(pickDefaultResultIndex([select('SELECT 1', 1), select('SELECT 2 WHERE 1 = 0', 0), write('SET @v = 2', 0)])).toBe(1);
+  });
   it('falls back to the last result when everything is transaction control, and 0 for none', () => {
     expect(pickDefaultResultIndex([write('START TRANSACTION', 0), write('COMMIT', 0)])).toBe(1);
     expect(pickDefaultResultIndex([])).toBe(0);

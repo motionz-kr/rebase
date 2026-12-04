@@ -328,7 +328,7 @@ func (c *MySQLConnector) ExecuteQueryStream(
 		}
 	}
 
-	rowsAffected, err := adapters.ExecuteSessionQuery(ctx, conn, query, onHeader, onRow)
+	rowsAffected, err := adapters.ExecuteStatelessQuery(ctx, conn, query, onHeader, onRow)
 	return rowsAffected, c.normalizeError(err)
 }
 
