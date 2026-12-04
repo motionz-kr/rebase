@@ -291,7 +291,7 @@ SQL result 전송은 ADR 0004에 따라 NDJSON streaming으로 시작한다.
 
 규칙:
 
-- 기본 query는 row limit을 적용한다.
+- 기본 query는 결과 집합별로 row limit을 적용한다. SQL 콘솔에서 한 문장이 여러 결과 집합을 반환하면 독립된 표로 전달한다.
 - 대용량 조회는 사용자가 명시적으로 large result fetch를 선택해야 한다.
 - engine은 전체 result set을 메모리에 버퍼링하지 않는다.
 - renderer grid가 처리하지 못하는 경우 Electron main process와 renderer 사이에서 chunk 단위 backpressure를 적용한다.

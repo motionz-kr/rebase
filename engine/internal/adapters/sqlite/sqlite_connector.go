@@ -399,7 +399,8 @@ func (c *SQLiteConnector) ExecuteQuerySessionStream(
 		onSessionStart(id)
 	}
 
-	rowsAffected, err := adapters.ExecuteSessionQuery(qctx, lease.Queryer, query, onHeader, onRow)
+	// The SQLite driver exposes a single result set and can stop at the preview cap.
+	rowsAffected, err := adapters.ExecuteStatelessQuery(qctx, lease.Queryer, query, onHeader, onRow)
 	err = lease.Complete(query, err)
 	return rowsAffected, c.normalizeError(err)
 }

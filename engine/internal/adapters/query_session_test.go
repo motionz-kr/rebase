@@ -108,31 +108,36 @@ func TestExecuteSessionQueryPreservesQueryResults(t *testing.T) {
 	}
 }
 
-func TestSessionQueryReturnsRows(t *testing.T) {
-	for _, tc := range []struct {
-		query string
-		want  bool
-	}{
-		{`WITH t AS (SELECT updated_at FROM items) SELECT * FROM t`, true},
-		{`WITH changed AS (DELETE FROM items RETURNING id) SELECT * FROM changed`, true},
-		{`WITH changed AS (DELETE FROM items RETURNING id) UPDATE items SET value=1`, false},
-		{`WITH t AS (SELECT 1) UPDATE items SET value=1`, false},
-		{`SELECT 'a;b'`, true},
-		{`(WITH t AS (SELECT updated_at FROM items) SELECT * FROM t)`, true},
-		{`WITH`, false},
-		{`WITH t AS (SELECT 1)`, false},
-		{`UPDATE items SET output=1`, false},
-		{`UPDATE items SET value='returning output'`, false},
-		{`UPDATE items SET value=1 /* RETURNING id */`, false},
-		{`UPDATE items SET "returning"=1`, false},
-		{`UPDATE items SET value=1 RETURNING id`, true},
-		{`UPDATE items SET value=1 OUTPUT inserted.id`, true},
-		{`UPDATE items SET value=1 OUTPUT inserted.id INTO @saved`, false},
-		{`CALL get_items()`, true},
-	} {
-		t.Run(tc.query, func(t *testing.T) {
-			if got := sessionQueryReturnsRows(tc.query); got != tc.want {
-				t.Fatalf("got %v, want %v", got, tc.want)
+// dynamicResultQueryer models a driver that can return a grid from a statement
+// whose shape depends on server session state.
+type dynamicResultQueryer struct {
+	*sql.DB
+}
+
+func (db dynamicResultQueryer) QueryContext(ctx context.Context, _ string, _ ...any) (*sql.Rows, error) {
+	return db.DB.QueryContext(ctx, "SELECT 42 AS answer")
+}
+
+func (db dynamicResultQueryer) ExecContext(ctx context.Context, _ string, _ ...any) (sql.Result, error) {
+	return db.DB.ExecContext(ctx, "SELECT 42 AS answer")
+}
+
+func TestExecuteSessionQueryStreamsDynamicResults(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for _, query := range []string{"EXECUTE prepared_query", "FETCH ALL FROM cursor_name", "EXEC dbo.result_procedure"} {
+		t.Run(query, func(t *testing.T) {
+			var columns []string
+			var results [][]any
+			n, err := ExecuteSessionQuery(context.Background(), dynamicResultQueryer{db}, query,
+				func(cols []string) error { columns = cols; return nil },
+				func(row []any) error { results = append(results, row); return nil })
+			if err != nil || n != 1 || !reflect.DeepEqual(columns, []string{"answer"}) || !reflect.DeepEqual(results, [][]any{{int64(42)}}) {
+				t.Fatalf("columns=%v results=%v count=%d err=%v", columns, results, n, err)
 			}
 		})
 	}
@@ -140,34 +145,42 @@ func TestSessionQueryReturnsRows(t *testing.T) {
 
 func TestIsPlainDMLWrite(t *testing.T) {
 	cases := map[string]bool{
-		"INSERT INTO t VALUES (1)":                                     true,
-		"  update t set a = 1 where id = 2;":                           true,
-		"-- note\nDELETE FROM t WHERE id = 1":                          true,
-		"/* c */ UPDATE t SET a = 1":                                   true,
-		"REPLACE INTO t VALUES (1)":                                    true,
-		"MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE": true,
-		"WITH x AS (SELECT 1) UPDATE t SET a = 1":                      true,
-		"WITH x AS (SELECT 1) /* n */ DELETE FROM t":                   true,
-		"UPDATE t SET a = 1 RETURNING id":                              false,
-		"INSERT INTO t VALUES (1) RETURNING *":                         false,
-		"DELETE FROM t OUTPUT deleted.id":                              false,
-		"WITH x AS (SELECT 1) SELECT * FROM x":                         false,
-		"SELECT 1":                                                     false,
-		"EXEC sp_help 't'":                                             false,
-		"EXECUTE sp_spaceused":                                         false,
-		"DECLARE @n int = 1 SELECT @n":                                 false,
-		"PREPARE p AS UPDATE t SET a = 1":                              false,
-		"EXECUTE p":                                                    false,
-		"EXPLAIN ANALYZE UPDATE t SET a = 1":                           false,
-		"UPDATE t SET a = 1; SELECT 2":                                 false,
-		"CREATE TABLE t (a int)":                                       false,
-		"":                                                             false,
-		"; UPDATE t SET v=1 RETURNING id":                              false,
-		";; INSERT INTO t VALUES (1)":                                  true,
-		"UPDATE t SET v = '\\' RETURNING id":                           false,
-		"UPDATE t SET v = 'unterminated":                               false,
-		"/*! UPDATE t SET v=1 */":                                      false,
-		"-- only a comment":                                            false,
+		"INSERT INTO t VALUES (1)":                                               true,
+		"  update t set a = 1 where id = 2;":                                     true,
+		"-- note\nDELETE FROM t WHERE id = 1":                                    true,
+		"/* c */ UPDATE t SET a = 1":                                             true,
+		"REPLACE INTO t VALUES (1)":                                              true,
+		"MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE":           true,
+		"WITH x AS (SELECT 1) UPDATE t SET a = 1":                                true,
+		"WITH x AS (SELECT 1) /* n */ DELETE FROM t":                             true,
+		"UPDATE t SET a = 1 RETURNING id":                                        false,
+		"INSERT INTO t VALUES (1) RETURNING *":                                   false,
+		"DELETE FROM t OUTPUT deleted.id":                                        false,
+		"UPDATE t SET output = 1":                                                true,
+		"UPDATE t SET a = 1 OUTPUT inserted.id INTO @updated":                    true,
+		"UPDATE t SET a = 1 OUTPUT inserted.id INTO @updated OUTPUT inserted.id": false,
+		"UPDATE t SET a = 1 SELECT a FROM t":                                     false,
+		"INSERT INTO t VALUES (1) SELECT 42 AS answer":                           false,
+		"INSERT INTO t SELECT 1 SELECT 42 AS answer":                             false,
+		"INSERT INTO t SELECT 1 UNION ALL SELECT 2":                              true,
+		"UPDATE t SET a = 1 EXEC dbo.result_procedure":                           false,
+		"WITH x AS (SELECT 1) SELECT * FROM x":                                   false,
+		"SELECT 1":                                                               false,
+		"EXEC sp_help 't'":                                                       false,
+		"EXECUTE sp_spaceused":                                                   false,
+		"DECLARE @n int = 1 SELECT @n":                                           false,
+		"PREPARE p AS UPDATE t SET a = 1":                                        false,
+		"EXECUTE p":                                                              false,
+		"EXPLAIN ANALYZE UPDATE t SET a = 1":                                     false,
+		"UPDATE t SET a = 1; SELECT 2":                                           false,
+		"CREATE TABLE t (a int)":                                                 false,
+		"":                                                                       false,
+		"; UPDATE t SET v=1 RETURNING id":                                        false,
+		";; INSERT INTO t VALUES (1)":                                            true,
+		"UPDATE t SET v = '\\' RETURNING id":                                     false,
+		"UPDATE t SET v = 'unterminated":                                         false,
+		"/*! UPDATE t SET v=1 */":                                                false,
+		"-- only a comment":                                                      false,
 	}
 	for query, want := range cases {
 		if got := IsPlainDMLWrite(query); got != want {

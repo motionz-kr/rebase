@@ -286,18 +286,6 @@ func (h *QueryHandler) ExecuteQuery() http.Handler {
 			})
 		}
 
-		// Row metadata header callback
-		onHeader := func(columns []string) error {
-			meta := map[string]any{
-				"type":    "meta",
-				"columns": columns,
-			}
-			data, _ := json.Marshal(meta)
-			_, err := fmt.Fprintf(w, "%s\n", data)
-			flusher.Flush()
-			return err
-		}
-
 		// Resolve the row cap: default unless the caller opts into a larger or
 		// unlimited fetch.
 		limit := defaultRowLimit
@@ -311,11 +299,27 @@ func (h *QueryHandler) ExecuteQuery() http.Handler {
 		streamed := 0
 		truncated := false
 
+		// A new header starts another grid. Carry the previous grid's limit
+		// status across the boundary; done carries the final grid's status.
+		onHeader := func(columns []string) error {
+			meta := map[string]any{
+				"type":              "meta",
+				"columns":           columns,
+				"previousTruncated": truncated,
+				"rowLimit":          limit,
+			}
+			streamed, truncated = 0, false
+			data, _ := json.Marshal(meta)
+			_, err := fmt.Fprintf(w, "%s\n", data)
+			flusher.Flush()
+			return err
+		}
+
 		// Individual row streaming callback
 		onRow := func(row []any) error {
 			if limit > 0 && streamed >= limit {
 				truncated = true
-				return errRowLimitReached // stop the connector early
+				return errRowLimitReached // stop delivering rows for this grid
 			}
 			rowMsg := map[string]any{
 				"type": "row",
@@ -357,8 +361,10 @@ func (h *QueryHandler) ExecuteQuery() http.Handler {
 		// Hitting the row cap is a successful, truncated result — not an error.
 		if executeErr != nil && !errors.Is(executeErr, errRowLimitReached) {
 			errMap := map[string]any{
-				"type":    "error",
-				"message": queryErrorMessage(transactionState, executeErr),
+				"type":      "error",
+				"message":   queryErrorMessage(transactionState, executeErr),
+				"truncated": truncated,
+				"rowLimit":  limit,
 			}
 			if transactionState != "" {
 				errMap["transactionState"] = transactionState

@@ -41,7 +41,7 @@ import { withExplicitRiskApproval } from '../lib/queryApproval';
 import { getDisconnectTransactionTabs } from '../lib/connectionLifecycle';
 import { canEnableTabWrite, resolveQueryAllowWrite, resolveTabWriteMode } from '../lib/queryTabPolicy';
 import { readQueryTabs, writeQueryTabs, type PersistedQueryTab } from '../lib/queryTabPersistence';
-import { chipLabel, formatRunSummary, isRowChanging, pickDefaultResultIndex, summarizeResults, zeroAffectedHint } from '../lib/resultSummary';
+import { chipLabel, defaultResultViewIndex, formatRunSummary, isRowChanging, resultViews, returnedRowCount, summarizeResults, zeroAffectedHint, type ResultGridData } from '../lib/resultSummary';
 import { applyStatementToPending, outcomeNotice, pendingLabel, type SavepointMark, type TransactionOutcome } from '../lib/pendingAffected';
 import { createMultiStatementResumePlan } from '../lib/multiStatementResume';
 import { canCloseQueryTabs, getQueryTabCloseIds, getRemainingActiveTabId, type QueryTabCloseScope } from '../lib/queryTabClose';
@@ -54,13 +54,10 @@ interface PolicyPrompt {
   verb: string;
 }
 
-// One statement's outcome when running a multi-statement script. The single-
-// statement path uses the flat columns/rows fields above; this is only populated
-// when the editor text contains more than one statement.
-interface ResultSet {
+// One statement's outcome, which can include several grids from the driver.
+interface ResultSet extends ResultGridData {
   statement: string;
-  columns: string[];
-  rows: unknown[][];
+  earlierGrids?: ResultGridData[];
   rowsAffected: number | null;
   error: string | null;
   truncated: boolean;
@@ -95,8 +92,10 @@ interface QueryTab {
   policyPrompt: PolicyPrompt | null;
   truncated: boolean;
   rowLimit: number;
-  // Multi-statement results (empty for single-statement runs).
+  // Completed scripts and single statements that returned multiple grids.
   resultSets: ResultSet[];
+  // Completed grids while a single statement is still streaming.
+  earlierGrids?: ResultGridData[];
   activeResultIndex: number;
   statementExecutions: StatementExecution[];
   // Compact summary of the last execution (for the status bar).
@@ -773,6 +772,9 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
           const updated = { ...tab };
 
           if (chunk.type === 'meta') {
+            if (tab.columns.length > 0) {
+              updated.earlierGrids = [...(tab.earlierGrids ?? []), { columns: tab.columns, rows: tab.rows, truncated: chunk.previousTruncated === true, rowLimit: chunk.rowLimit }];
+            }
             updated.columns = chunk.columns ?? [];
             updated.rows = [];
           } else if (chunk.type === 'row') {
@@ -789,13 +791,15 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
               );
             }
           } else if (chunk.type === 'done') {
+            const statement = tab.lastExecutedSql ?? tab.query;
+            const truncated = chunk.truncated === true || !!tab.earlierGrids?.some((grid) => grid.truncated);
             updated.transactionState = resolveRunTransactionState(chunk.transactionState, 'idle');
             const applied = applyStatementToPending({ pending: tab.pendingAffected, savepoints: tab.pendingSavepoints, lowerBound: tab.pendingLowerBound }, {
               sql: tab.lastExecutedSql ?? tab.query,
               hasColumns: updated.columns.length > 0,
               rowsAffected: chunk.rowsAffected ?? null,
               error: null,
-              truncated: chunk.truncated === true,
+              truncated,
               transactionStateAfter: updated.transactionState,
             }, { driver, transactionStateBefore: tab.transactionState });
             updated.pendingAffected = applied.tally.pending;
@@ -810,11 +814,17 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
             updated.rowLimit = chunk.rowLimit ?? 0;
             updated.elapsedTimeMs = tab.startTime ? Date.now() - tab.startTime : 0;
             updated.queryId = null;
+            if (tab.earlierGrids?.length) {
+              updated.resultSets = [{ statement, columns: tab.columns, rows: tab.rows, earlierGrids: tab.earlierGrids, rowsAffected: updated.rowsAffected,
+                error: null, truncated: updated.truncated, rowLimit: updated.rowLimit }];
+              updated.earlierGrids = undefined;
+            }
+            const rowCount = tab.columns.length > 0 ? returnedRowCount(tab) : null;
             updated.lastExec = {
-              sql: tab.lastExecutedSql ?? tab.query,
+              sql: statement,
               durationMs: updated.elapsedTimeMs,
-              rowCount: updated.columns.length > 0 ? updated.rows.length : null,
-              rowsAffected: updated.columns.length > 0 ? null : chunk.rowsAffected ?? null,
+              rowCount,
+              rowsAffected: rowCount === null && isRowChanging(statement) ? updated.rowsAffected : null,
               error: null,
             };
             const runningIndex = updated.statementExecutions.findIndex((execution) => execution.state === 'running');
@@ -829,13 +839,19 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
                 durationMs: updated.elapsedTimeMs,
                 success: true,
                 errorMessage: null,
-                rowCount: updated.rows.length || chunk.rowsAffected,
+                rowCount: rowCount ?? (isRowChanging(statement) ? updated.rowsAffected : 0),
               })
               .then(() => onQueryExecuted?.())
               .catch((err) => console.error('Failed to log history:', err));
           } else if (chunk.type === 'error') {
             updated.loading = false;
-            updated.error = chunk.message ?? null;
+            updated.error = chunk.message ?? 'Query error';
+            if (tab.earlierGrids?.length) {
+              updated.resultSets = [{ statement: tab.lastExecutedSql ?? tab.query, columns: tab.columns, rows: tab.rows,
+                earlierGrids: tab.earlierGrids, rowsAffected: null, error: updated.error, truncated: chunk.truncated === true, rowLimit: chunk.rowLimit ?? 0 }];
+              updated.activeResultIndex = defaultResultViewIndex(updated.resultSets);
+              updated.earlierGrids = undefined;
+            }
             updated.elapsedTimeMs = tab.startTime ? Date.now() - tab.startTime : 0;
             updated.queryId = null;
             updated.transactionState = resolveRunTransactionState(chunk.transactionState, 'failed');
@@ -895,7 +911,8 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
       const queryId = `query-${crypto.randomUUID()}`;
       multiCancelRef.current = queryId;
       let columns: string[] = [];
-      const rows: unknown[][] = [];
+      let rows: unknown[][] = [];
+      const earlierGrids: ResultGridData[] = [];
       let settled = false;
       const finish = (payload: { result?: ResultSet; policy?: PolicyPrompt; sessionLost?: boolean }) => {
         if (settled) return;
@@ -906,7 +923,11 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
       const cleanup = window.electronAPI.onQueryStreamChunk((qid, chunk) => {
         if (qid !== queryId) return;
         if (chunk.type === 'meta') {
+          if (columns.length > 0) {
+            earlierGrids.push({ columns, rows, truncated: chunk.previousTruncated === true, rowLimit: chunk.rowLimit });
+          }
           columns = chunk.columns ?? [];
+          rows = [];
         } else if (chunk.type === 'row') {
           rows.push(chunk.data ?? []);
         } else if (chunk.type === 'policy') {
@@ -921,7 +942,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
             hasColumns: columns.length > 0,
             rowsAffected: chunk.rowsAffected ?? null,
             error: null,
-            truncated: chunk.truncated === true,
+            truncated: chunk.truncated === true || earlierGrids.some((grid) => grid.truncated),
             transactionStateAfter: chunk.transactionState ?? 'idle',
           }, { driver, transactionStateBefore: currentTab?.transactionState });
           if (shouldDiscardSession(chunk.transactionState)) discardLostSession(opts.tabId);
@@ -931,6 +952,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
               statement: stmt,
               columns,
               rows,
+              earlierGrids,
               rowsAffected: chunk.rowsAffected ?? null,
               error: null,
               truncated: chunk.truncated === true,
@@ -949,7 +971,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
             updateTabTransaction(opts.tabId, { transactionState: chunk.transactionState ?? 'failed', pendingAffected: errTally.pending, pendingSavepoints: errTally.savepoints, pendingLowerBound: errTally.lowerBound === true });
           }
           finish({
-            result: { statement: stmt, columns, rows, rowsAffected: null, error: chunk.message ?? null, truncated: false, rowLimit: 0 },
+            result: { statement: stmt, columns, rows, earlierGrids, rowsAffected: null, error: chunk.message ?? 'Query error', truncated: chunk.truncated === true, rowLimit: chunk.rowLimit ?? 0 },
             sessionLost: shouldDiscardSession(chunk.transactionState),
           });
         }
@@ -1002,7 +1024,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
           startTime,
           elapsedTimeMs: null,
           policyPrompt: null,
-          activeResultIndex: Math.min(t.activeResultIndex, Math.max(0, t.resultSets.length - 1)),
+          activeResultIndex: Math.min(t.activeResultIndex, Math.max(0, resultViews(t.resultSets).length - 1)),
           statementExecutions: t.statementExecutions.map((execution, index) => {
             if (index === startIndex) return { ...execution, state: 'running' as const, message: undefined };
             if (index > startIndex) return { ...execution, state: 'pending' as const, message: undefined };
@@ -1024,6 +1046,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
         policyPrompt: null,
         truncated: false,
         resultSets: [],
+        earlierGrids: undefined,
         activeResultIndex: 0,
         statementExecutions: statementRanges.map((range) => ({ ...range, state: 'pending' as const })),
       };
@@ -1086,7 +1109,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
             durationMs: 0,
             success: !r.result.error,
             errorMessage: r.result.error,
-            rowCount: r.result.rows.length || r.result.rowsAffected || 0,
+            rowCount: r.result.columns.length > 0 ? returnedRowCount(r.result) : r.result.rowsAffected ?? 0,
           })
           .then(() => onQueryExecuted?.())
           .catch(() => {});
@@ -1156,9 +1179,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
               ...t,
               loading: false,
               elapsedTimeMs: elapsed,
-              // Land on the result that carries the answer (first failure, else the
-              // last non-transaction-control statement), not on statement 1.
-              activeResultIndex: pickDefaultResultIndex(collected),
+              activeResultIndex: defaultResultViewIndex(collected),
               ...(lastOutcome
                 ? { transactionNotice: outcomeNotice(lastOutcome) }
                 : {}),
@@ -1280,6 +1301,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
               policyPrompt: null,
               truncated: false,
               resultSets: [],
+              earlierGrids: undefined,
               activeResultIndex: 0,
               lastExecutedSql: sql,
               statementExecutions: statementRanges.map((range) => ({ ...range, state: 'running' as const })),
@@ -1906,23 +1928,25 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
         )}
 
         {activeTab.resultSets.length > 0 ? (
-          /* Multi-statement: one result set per statement, switchable via the strip. */
+          /* Script results and multi-grid statements share the result strip. */
           (() => {
-            const sets = activeTab.resultSets;
-            const idx = Math.min(activeTab.activeResultIndex, sets.length - 1);
-            const rs = sets[idx];
+            const views = resultViews(activeTab.resultSets);
+            const idx = Math.min(activeTab.activeResultIndex, views.length - 1);
+            const selected = views[idx];
+            const rs = selected.grid ? { ...selected.result, ...selected.grid, error: null } : selected.result;
             return (
               <>
-                <div className="result-summary" data-testid="run-summary">{formatRunSummary(summarizeResults(sets))}</div>
+                <div className="result-summary" data-testid="run-summary">{formatRunSummary(summarizeResults(activeTab.resultSets))}</div>
                 <div className="result-strip">
-                  {sets.map((s, i) => (
+                  {views.map(({ result, statementIndex, grid, gridIndex }, i) => (
                     <button
                       key={i}
-                      className={`result-chip ${i === idx ? 'active' : ''} ${s.error ? 'err' : ''}`}
+                      className={`result-chip ${i === idx ? 'active' : ''} ${result.error && !grid ? 'err' : ''}`}
                       onClick={() => setTabs((prev) => prev.map((t) => (t.id === activeTabId ? { ...t, activeResultIndex: i } : t)))}
-                      title={s.statement}
+                      title={result.statement}
+                      aria-pressed={i === idx}
                     >
-                      {chipLabel(i, s)}
+                      {chipLabel(statementIndex, grid ? { ...result, ...grid, error: null } : result, gridIndex)}
                     </button>
                   ))}
                   {activeTab.loading && <span className="spinner" style={{ marginLeft: 8 }} />}
@@ -1938,8 +1962,8 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
                   <div className="alert" style={{ background: 'var(--green-soft)', color: 'var(--green)' }}>
                     {rs.txOutcome
                       ? outcomeNotice(rs.txOutcome)
-                      : isRowChanging(rs.statement)
-                      ? `Statement executed. Rows affected: ${rs.rowsAffected ?? 0}`
+                      : isRowChanging(rs.statement) && rs.rowsAffected !== null
+                      ? `Statement executed. Rows affected: ${rs.rowsAffected}`
                       : 'Statement executed.'}
                     {(() => {
                       const hint = zeroAffectedHint(driver, rs.statement, rs.rowsAffected);
@@ -1951,11 +1975,11 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
                     {rs.truncated && (
                       <div className="trunc-bar">
                         <span>
-                          Showing first {rs.rows.length.toLocaleString()} rows (capped at {rs.rowLimit.toLocaleString()}).
+                          Showing first {rs.rows.length.toLocaleString()} rows (capped at {(rs.rowLimit ?? 0).toLocaleString()}).
                         </span>
                       </div>
                     )}
-                    <ResultGrid columns={rs.columns} rows={rs.rows} />
+                    <ResultGrid key={idx} columns={rs.columns} rows={rs.rows} />
                   </>
                 )}
               </>
@@ -1977,7 +2001,9 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ profileId, driver, dat
               activeTab.rowsAffected !== null &&
               activeTab.columns.length === 0 && (
                 <div className="alert" style={{ background: 'var(--green-soft)', color: 'var(--green)' }}>
-                  Statement executed. Rows affected: {activeTab.rowsAffected}
+                  {isRowChanging(activeTab.lastExecutedSql ?? activeTab.query)
+                    ? `Statement executed. Rows affected: ${activeTab.rowsAffected}`
+                    : 'Statement executed.'}
                   {(() => {
                     const hint = zeroAffectedHint(driver, activeTab.lastExecutedSql ?? activeTab.query, activeTab.rowsAffected);
                     return hint ? <div className="affected-hint">{hint}</div> : null;

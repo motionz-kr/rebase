@@ -69,6 +69,15 @@ test.describe('multi-statement result summary', () => {
     await chips.nth(2).click();
     await expect(win.locator('.results .alert')).toContainText('Rows affected: 2');
 
+    await typeQuery(win, 'SELECT id AS empty_result FROM e2e_summary WHERE id = 0; UPDATE e2e_summary SET v = 2 WHERE id = 0;');
+    await run();
+    await expect(chips).toHaveCount(2);
+    await expect(chips.first()).toHaveAttribute('aria-pressed', 'true');
+    await expect(win.locator('.results').getByText('empty_result', { exact: true })).toBeVisible();
+    await expect(win.locator('.grid-empty')).toHaveText('No rows.');
+    await chips.last().click();
+    await expect(win.locator('.results .alert')).toContainText('Rows affected: 0');
+
     // A failing statement stops the run and becomes the selected result.
     await typeQuery(win, ['SELECT 1;', 'UPDATE e2e_missing_table SET v = 1 WHERE id = 1;', 'SELECT 2;'].join('\n'));
     await run();
