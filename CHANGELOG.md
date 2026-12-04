@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.40.4](https://github.com/motionz-kr/rebase/compare/v0.40.3...v0.40.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* **query:** 쿼리 실행 결과 표 표시 ([6ce4d08](https://github.com/motionz-kr/rebase/commit/6ce4d087f2f41e83a41ebb5d2e39d84cadb46b85))
+* **query:** 쿼리 실행 결과 표 표시 ([89c3fb0](https://github.com/motionz-kr/rebase/commit/89c3fb081d01a188db24ff9e1b8af79d555fbe64))
+
 ## [0.40.3](https://github.com/motionz-kr/rebase/compare/v0.40.2...v0.40.3) (2026-11-25)
 
 
