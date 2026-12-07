@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.5](https://github.com/motionz-kr/rebase/compare/v0.40.4...v0.40.5) (2026-12-07)
+
+
+### Bug Fixes
+
+* **mcp:** 읽기 쿼리 실행 시간 상한 적용 ([fe4cf63](https://github.com/motionz-kr/rebase/commit/fe4cf639c2e47e73727dd47a59d714da8ce11267))
+
 ## [0.40.4](https://github.com/motionz-kr/rebase/compare/v0.40.3...v0.40.4) (2026-12-04)
 
 
