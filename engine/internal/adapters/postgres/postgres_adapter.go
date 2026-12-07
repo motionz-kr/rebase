@@ -108,7 +108,7 @@ func (c *PostgreSQLConnector) ListDatabases(ctx context.Context, p domain.Connec
 }
 
 func (c *PostgreSQLConnector) ListTables(ctx context.Context, p domain.ConnectionProfile, password string, database string) ([]ports.TableInfo, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +136,7 @@ func (c *PostgreSQLConnector) ListTables(ctx context.Context, p domain.Connectio
 }
 
 func (c *PostgreSQLConnector) DescribeTable(ctx context.Context, p domain.ConnectionProfile, password string, database string, table string) (ports.TableDescription, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return ports.TableDescription{}, err
 	}
@@ -152,6 +152,22 @@ func (c *PostgreSQLConnector) DescribeTable(ctx context.Context, p domain.Connec
 		return ports.TableDescription{}, c.normalizeError(err)
 	}
 	defer rows.Close()
+
+	var columns []ports.ColumnInfo
+	for rows.Next() {
+		var colName, dataType, isNullable string
+		if err := rows.Scan(&colName, &dataType, &isNullable); err != nil {
+			return ports.TableDescription{}, c.normalizeError(err)
+		}
+		columns = append(columns, ports.ColumnInfo{
+			Name:     colName,
+			Type:     dataType,
+			Nullable: isNullable == "YES",
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return ports.TableDescription{}, c.normalizeError(err)
+	}
 
 	pkRows, err := db.QueryContext(ctx, `
 		SELECT kcu.column_name
@@ -175,26 +191,15 @@ func (c *PostgreSQLConnector) DescribeTable(ctx context.Context, p domain.Connec
 		}
 	}
 
-	var columns []ports.ColumnInfo
-	for rows.Next() {
-		var colName, dataType, isNullable string
-		if err := rows.Scan(&colName, &dataType, &isNullable); err != nil {
-			return ports.TableDescription{}, c.normalizeError(err)
-		}
-
-		columns = append(columns, ports.ColumnInfo{
-			Name:       colName,
-			Type:       dataType,
-			Nullable:   isNullable == "YES",
-			PrimaryKey: pkColumns[colName],
-		})
+	for i := range columns {
+		columns[i].PrimaryKey = pkColumns[columns[i].Name]
 	}
 
 	return ports.TableDescription{Columns: columns}, nil
 }
 
 func (c *PostgreSQLConnector) ListColumns(ctx context.Context, p domain.ConnectionProfile, password string, database string) ([]ports.ColumnRef, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +228,7 @@ func (c *PostgreSQLConnector) ListColumns(ctx context.Context, p domain.Connecti
 }
 
 func (c *PostgreSQLConnector) GetTableDDL(ctx context.Context, p domain.ConnectionProfile, password string, database string, table string) (string, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return "", err
 	}
@@ -328,7 +333,18 @@ func (c *PostgreSQLConnector) ExecuteQueryStream(
 	// 2. Execute query. Plain DML without RETURNING goes through ExecContext so
 	// RowsAffected() is reported instead of a row count of 0; everything else
 	// (PREPARE/EXECUTE, DO, ...) keeps streaming rows.
+	finish, err := c.boundRead(ctx, db, conn, pid)
+	if err != nil {
+		return 0, err
+	}
+	defer finish()
+
 	rowsAffected, err := adapters.ExecuteStatelessQuery(ctx, conn, query, onHeader, onRow)
+	if _, bounded := ports.SQLReadBudgetFrom(ctx); bounded {
+		if serverError, ok := err.(*pqDriver.Error); ok && serverError.Code == "57014" && strings.Contains(serverError.Message, "statement timeout") {
+			return 0, ports.ErrSQLReadTimeout
+		}
+	}
 	return rowsAffected, c.normalizeError(err)
 }
 
@@ -415,7 +431,7 @@ func (c *PostgreSQLConnector) CancelSession(ctx context.Context, p domain.Connec
 	}
 	defer db.Close()
 
-	_, err = db.ExecContext(ctx, "SELECT pg_cancel_backend($1)", sessionID)
+	_, err = cancelBackend(ctx, db, sessionID)
 	return c.normalizeError(err)
 }
 
@@ -615,7 +631,7 @@ func (c *PostgreSQLConnector) GetSchemaGraph(ctx context.Context, p domain.Conne
 }
 
 func (c *PostgreSQLConnector) ListForeignKeys(ctx context.Context, p domain.ConnectionProfile, password string, database string, table string) ([]ports.ForeignKey, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return nil, err
 	}
@@ -646,7 +662,7 @@ func (c *PostgreSQLConnector) ListForeignKeys(ctx context.Context, p domain.Conn
 // ListIndexes returns the table's indexes (schema public), one entry per index
 // with its columns in definition order.
 func (c *PostgreSQLConnector) ListIndexes(ctx context.Context, p domain.ConnectionProfile, password string, database string, table string) ([]ports.Index, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return nil, err
 	}

@@ -77,6 +77,7 @@ export interface ConnectionProfile {
   mcpEnabled?: boolean;
   mcpDataExposure?: string;
   mcpWriteMode?: string;
+  mcpReadTimeoutSeconds?: number;
   mcpAllowedDatabases?: string;
   mcpAllowedSchemas?: string;
   mcpAllowedTables?: string;
@@ -1188,10 +1189,12 @@ function App() {
                         connName={formName}
                         initialEnabled={profiles.find((p) => p.id === editingId)?.mcpEnabled ?? false}
                         initialWriteMode={profiles.find((p) => p.id === editingId)?.mcpWriteMode}
+                        initialReadTimeoutSeconds={profiles.find((p) => p.id === editingId)?.mcpReadTimeoutSeconds}
                         initialAllowedDatabases={profiles.find((p) => p.id === editingId)?.mcpAllowedDatabases}
                         initialAllowedSchemas={profiles.find((p) => p.id === editingId)?.mcpAllowedSchemas}
                         initialAllowedTables={profiles.find((p) => p.id === editingId)?.mcpAllowedTables}
                         onOpenActivity={() => setShowMcpActivity(true)}
+                        onReadTimeoutSaved={() => void loadProfiles()}
                         onSaved={({ enabled, exposure, scope, writeMode }) => {
                           setProfiles((current) => current.map((profile) => profile.id === editingId ? {
                             ...profile,

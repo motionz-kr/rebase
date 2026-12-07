@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 )
 
 const protocolVersion = "2024-11-05"
+const stdioInputLimit = 8 * 1024 * 1024
 
 type Server struct {
 	registry       *agent.Registry
@@ -108,6 +110,30 @@ type rpcResponse struct {
 	Error   *rpcError        `json:"error,omitempty"`
 }
 
+type pendingRPC struct {
+	line      []byte
+	request   rpcRequest
+	cancel    context.CancelFunc
+	cancelled bool
+}
+
+func rpcID(raw json.RawMessage) string {
+	var text string
+	if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &text) == nil {
+		return "string:" + text
+	}
+	return string(raw)
+}
+
+func (p *pendingRPC) cancelIfRequested(id string) {
+	if p != nil && p.request.Method == "tools/call" && p.request.ID != nil && rpcID(*p.request.ID) == id {
+		p.cancelled = true
+		if p.cancel != nil {
+			p.cancel()
+		}
+	}
+}
+
 // Serve runs until EOF or cancellation, including while input is idle. The
 // caller owns the reader and closes it when finished; stdin's blocking OS read
 // cannot always be interrupted by File.Close, so reading must not block shutdown.
@@ -131,7 +157,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) (serveE
 	messages := make(chan inputMessage)
 	go func() {
 		sc := bufio.NewScanner(in)
-		sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+		sc.Buffer(make([]byte, 0, 64*1024), stdioInputLimit)
 		for sc.Scan() {
 			// Scanner reuses its buffer; the handler owns this message's bytes.
 			msg := inputMessage{line: append([]byte(nil), sc.Bytes()...)}
@@ -147,29 +173,79 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) (serveE
 		}
 	}()
 	enc := json.NewEncoder(out)
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case msg := <-messages:
-			if err := ctx.Err(); err != nil {
-				return err
+	replies := make(chan *rpcResponse, 1)
+	var active *pendingRPC
+	var pending []*pendingRPC
+	pendingBytes := 0
+	input := messages
+	stopping := ctx.Done()
+	for input != nil || active != nil || len(pending) != 0 {
+		if active == nil && len(pending) != 0 {
+			request := pending[0]
+			pending[0], pending = nil, pending[1:]
+			pendingBytes -= len(request.line)
+			if request.cancelled || (input == nil && request.request.Method == "tools/call") {
+				continue
 			}
+			callCtx, cancelCall := context.WithCancel(ctx)
+			request.cancel = cancelCall
+			active = request
+			go func() {
+				replies <- s.Handle(callCtx, request.line)
+			}()
+		}
+		select {
+		case <-stopping:
+			// Wait for any active call's database cleanup before the process exits.
+			input, pending, stopping = nil, nil, nil
+			serveErr = ctx.Err()
+		case msg := <-input:
 			if msg.done {
-				return msg.err
+				input, serveErr = nil, msg.err
+				if active != nil && active.request.Method == "tools/call" {
+					active.cancel()
+				}
+				continue
 			}
 			if len(msg.line) == 0 {
 				continue
 			}
-			resp := s.Handle(ctx, msg.line)
-			if resp == nil {
+			request := &pendingRPC{line: msg.line}
+			_ = json.Unmarshal(msg.line, &request.request)
+			if request.request.Method == "notifications/cancelled" && request.request.ID == nil {
+				var params struct {
+					RequestID json.RawMessage `json:"requestId"`
+				}
+				if json.Unmarshal(request.request.Params, &params) == nil && len(params.RequestID) != 0 {
+					id := rpcID(params.RequestID)
+					active.cancelIfRequested(id)
+					for _, queued := range pending {
+						queued.cancelIfRequested(id)
+					}
+				}
 				continue
-			} // notification: no reply
+			}
+			pendingBytes += len(msg.line)
+			if pendingBytes > stdioInputLimit {
+				serveErr = errors.New("MCP stdio request queue is full")
+				input, pending, stopping = nil, nil, nil
+				cancel()
+				continue
+			}
+			pending = append(pending, request)
+		case resp := <-replies:
+			discard := active.cancelled || ctx.Err() != nil
+			active.cancel()
+			active = nil
+			if discard || resp == nil {
+				continue
+			}
 			if err := enc.Encode(resp); err != nil {
 				return err
 			}
 		}
 	}
+	return serveErr
 }
 
 // Handle processes one JSON-RPC message and returns the response, or nil for
@@ -229,9 +305,17 @@ func (s *Server) Handle(ctx context.Context, raw []byte) *rpcResponse {
 				profileID = selected
 			}
 		}
-		requestSecrets = mergeSecrets(requestSecrets, s.secretValues(ctx))
+		if ctx.Err() == nil {
+			requestSecrets = mergeSecrets(requestSecrets, s.secretValues(ctx))
+		}
 		if err != nil {
-			s.recordForProfileWithSecrets(ctx, profileID, "tool_call", p.Name, "error", err.Error(), queryText, started, requestSecrets)
+			status, message := "error", err.Error()
+			if errors.Is(err, context.Canceled) {
+				status, message = "cancelled", "클라이언트가 요청을 취소했습니다. "+message
+			}
+			recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			s.recordForProfileWithSecrets(recordCtx, profileID, "tool_call", p.Name, status, message, queryText, started, requestSecrets)
 			return reply(map[string]any{
 				"content": []map[string]any{{"type": "text", "text": err.Error()}},
 				"isError": true,

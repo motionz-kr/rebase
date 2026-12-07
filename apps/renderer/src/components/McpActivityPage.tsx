@@ -363,7 +363,7 @@ export const McpActivityPage: React.FC<Props> = ({ profiles, onClose, onReviewCo
                       <span className="mcp-activity-direction">{inbound ? <ArrowDownLeft size={13} /> : <ArrowUpRight size={13} />} {inbound ? '인바운드' : '아웃바운드'}</span>
                       <span className="mcp-activity-event"><strong>{eventLabel(event)}</strong>{event.tool && <code>{event.tool}</code>}</span>
                       <span className="mcp-activity-target">{event.profileId ? <Database size={13} /> : <Server size={13} />}{targetLabel(event)}</span>
-                      <span className={`mcp-activity-result ${event.status}`}>{event.status === 'success' ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}{event.status === 'success' ? '성공' : '실패'}</span>
+                      <span className={`mcp-activity-result ${event.status}`}>{event.status === 'success' ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}{event.status === 'cancelled' ? '취소' : event.status === 'success' ? '성공' : '실패'}</span>
                       <span className="mcp-activity-duration"><Clock3 size={12} /> {formatDuration(event.durationMs)}</span>
                       <span className="mcp-activity-expand">{expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
                     </button>

@@ -368,6 +368,7 @@ func main() {
 	})
 	migrations = append(migrations, sqlite.SSHProfileMigration)
 	migrations = append(migrations, sqlite.GCPCloudSQLProfileMigration)
+	migrations = append(migrations, sqlite.MCPReadTimeoutMigration)
 	if err := migrationRunner.Run(migrations); err != nil {
 		log.Fatalf("failed to run migrations: %v", err)
 	}

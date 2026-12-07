@@ -341,7 +341,7 @@ func TestSetMCPConnectionSettingsUsesFullResultMode(t *testing.T) {
 		t.Fatalf("CreateProfile: %v", err)
 	}
 
-	if err := service.SetMCPConnectionSettings(ctx, p.ID, true, "metadata", domain.MCPWriteModeApproval); err != nil {
+	if err := service.SetMCPConnectionSettings(ctx, p.ID, true, domain.MCPWriteModeApproval, nil, nil); err != nil {
 		t.Fatalf("SetMCPConnectionSettings: %v", err)
 	}
 	got, err := service.ListProfiles(ctx)
@@ -365,7 +365,7 @@ func TestSetMCPConnectionSettingsAcceptsFullAccess(t *testing.T) {
 		t.Fatalf("CreateProfile: %v", err)
 	}
 
-	if err := service.SetMCPConnectionSettings(ctx, p.ID, true, "unrestricted", domain.MCPWriteModeFullAccess); err != nil {
+	if err := service.SetMCPConnectionSettings(ctx, p.ID, true, domain.MCPWriteModeFullAccess, nil, nil); err != nil {
 		t.Fatalf("SetMCPConnectionSettings: %v", err)
 	}
 	got, err := service.ListProfiles(ctx)

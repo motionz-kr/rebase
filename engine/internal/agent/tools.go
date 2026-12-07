@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -83,16 +84,15 @@ func recordQuery(ctx context.Context, sql string) {
 
 // diagnostic runs a read-only diagnostic query, degrading to an availability
 // note when the source (perf schema / extension) is missing rather than erroring.
-func diagnostic(ctx context.Context, conn sqlReader, p domain.ConnectionProfile, password, sql string) any {
-	return diagnosticInDatabase(ctx, conn, p, password, p.Database, sql)
-}
-
-func diagnosticInDatabase(ctx context.Context, conn sqlReader, p domain.ConnectionProfile, password, database, sql string) any {
+func diagnosticInDatabase(ctx context.Context, conn sqlReader, p domain.ConnectionProfile, password, database, sql string) (any, error) {
 	res, err := runReadQueryInDatabase(ctx, conn, p, password, database, sql)
-	if err != nil {
-		return map[string]any{"available": false, "reason": err.Error()}
+	if _, bounded := ports.SQLReadBudgetFrom(ctx); bounded && errors.Is(err, ports.ErrSQLReadTimeout) {
+		return nil, err
 	}
-	return res
+	if err != nil {
+		return map[string]any{"available": false, "reason": err.Error()}, nil
+	}
+	return res, nil
 }
 
 // runReadQuery executes a read-only query and collects up to readQueryLimit rows.
@@ -292,6 +292,15 @@ func newSQLRegistry(conn sqlReader, p domain.ConnectionProfile, password, databa
 		}
 		return ValidateMCPQueryScope(p.Driver, target, scope, query)
 	}
+	authorizeReadQuery := func(target, query string) error {
+		if err := authorizeQuery(target, query); err != nil {
+			return err
+		}
+		if writeConfig != nil && !domain.ClassifyQuery(query).ReadOnly {
+			return fmt.Errorf("MCP read tools require a single read-only statement")
+		}
+		return nil
+	}
 	denyUnscopedDiagnostics := func(target string) error {
 		if len(scope.AllowedSchemas) > 0 || len(scope.AllowedTables) > 0 {
 			return fmt.Errorf("MCP diagnostic tool is unavailable when schema/table scope is configured")
@@ -413,7 +422,7 @@ func newSQLRegistry(conn sqlReader, p domain.ConnectionProfile, password, databa
 		},
 		Run: func(ctx context.Context, args map[string]any) (any, error) {
 			target := targetDatabase(args)
-			if err := authorizeQuery(target, strArg(args, "sql")); err != nil {
+			if err := authorizeReadQuery(target, strArg(args, "sql")); err != nil {
 				return nil, err
 			}
 			return runReadQueryInDatabase(ctx, conn, p, password, target, strArg(args, "sql"))
@@ -465,7 +474,7 @@ func newSQLRegistry(conn sqlReader, p domain.ConnectionProfile, password, databa
 		},
 		Run: func(ctx context.Context, args map[string]any) (any, error) {
 			target := targetDatabase(args)
-			if err := authorizeQuery(target, strArg(args, "sql")); err != nil {
+			if err := authorizeReadQuery(target, strArg(args, "sql")); err != nil {
 				return nil, err
 			}
 			return runReadQueryInDatabase(ctx, conn, p, password, target, "EXPLAIN "+strArg(args, "sql"))
@@ -641,7 +650,7 @@ func newSQLRegistry(conn sqlReader, p domain.ConnectionProfile, password, databa
 			} else {
 				sql = fmt.Sprintf("SELECT digest_text, count_star AS calls, round(avg_timer_wait/1000000000, 2) AS avg_ms FROM performance_schema.events_statements_summary_by_digest WHERE schema_name = DATABASE() ORDER BY avg_timer_wait DESC LIMIT %d", limit)
 			}
-			return diagnosticInDatabase(ctx, conn, p, password, target, sql), nil
+			return diagnosticInDatabase(ctx, conn, p, password, target, sql)
 		},
 	})
 
@@ -662,9 +671,19 @@ func newSQLRegistry(conn sqlReader, p domain.ConnectionProfile, password, databa
 			} else {
 				sql = "SELECT object_name AS table_name, index_name FROM performance_schema.table_io_waits_summary_by_index_usage WHERE object_schema = DATABASE() AND index_name IS NOT NULL AND index_name <> 'PRIMARY' AND count_star = 0 ORDER BY object_name"
 			}
-			return diagnosticInDatabase(ctx, conn, p, password, target, sql), nil
+			return diagnosticInDatabase(ctx, conn, p, password, target, sql)
 		},
 	})
+
+	if writeConfig != nil {
+		// These are the SQL reads registered above. Write and proposal tools
+		// retain their own execution policy.
+		seconds := domain.EffectiveMCPReadTimeout(p.McpReadTimeoutSeconds)
+		for name, tool := range r.tools {
+			tool.Run = boundedMCPRead(seconds, tool.Run)
+			r.tools[name] = tool
+		}
+	}
 
 	r.add(Tool{
 		Spec: ports.ToolSpec{

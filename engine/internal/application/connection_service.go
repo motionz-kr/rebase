@@ -135,6 +135,9 @@ func (s *ConnectionService) UpdateProfile(ctx context.Context, p *domain.Connect
 		return errors.New("connection profile changed since it was loaded; refresh and review the latest values")
 	}
 	p.SecretRef = existing.SecretRef
+	if p.McpReadTimeoutSeconds == nil {
+		p.McpReadTimeoutSeconds = existing.McpReadTimeoutSeconds
+	}
 	if p.SecretRef == "" {
 		p.SecretRef = connectionSecretRef(p.ID)
 	}
@@ -236,30 +239,26 @@ func (s *ConnectionService) HasOAuthToken(ctx context.Context, provider string) 
 	return err == nil && v != ""
 }
 
-// SetMCPConnectionSettings toggles MCP exposure for a profile. The
-// dataExposure argument remains for IPC/API compatibility, but MCP now
-// returns tool results in full; only credentials are redacted by the server.
-func (s *ConnectionService) SetMCPConnectionSettings(ctx context.Context, id string, enabled bool, dataExposure string, writeMode ...string) error {
+// SetMCPConnectionSettings saves the settings supplied by the connection panel.
+func (s *ConnectionService) SetMCPConnectionSettings(ctx context.Context, id string, enabled bool, writeMode string, scope *domain.MCPAccessScope, readTimeoutSeconds *int) error {
+	if err := domain.ValidateMCPReadTimeout(readTimeoutSeconds); err != nil {
+		return err
+	}
 	p, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return err
 	}
-	_ = dataExposure
 	p.McpEnabled = enabled
 	p.McpDataExposure = "unrestricted"
-	if len(writeMode) > 0 && writeMode[0] != "" {
-		p.McpWriteMode = domain.NormalizeMCPWriteMode(writeMode[0])
+	if writeMode != "" {
+		p.McpWriteMode = domain.NormalizeMCPWriteMode(writeMode)
 	}
-	return s.repo.Update(ctx, p)
-}
-
-// SetMCPAccessScope persists the engine-enforced database/schema/table scope.
-func (s *ConnectionService) SetMCPAccessScope(ctx context.Context, id string, scope domain.MCPAccessScope) error {
-	p, err := s.repo.GetByID(ctx, id)
-	if err != nil {
-		return err
+	if scope != nil {
+		p.SetMCPAccessScope(*scope)
 	}
-	p.SetMCPAccessScope(scope)
+	if readTimeoutSeconds != nil {
+		p.McpReadTimeoutSeconds = readTimeoutSeconds
+	}
 	return s.repo.Update(ctx, p)
 }
 

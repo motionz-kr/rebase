@@ -131,7 +131,7 @@ func (c *MySQLConnector) ListDatabases(ctx context.Context, p domain.ConnectionP
 }
 
 func (c *MySQLConnector) ListTables(ctx context.Context, p domain.ConnectionProfile, password string, database string) ([]ports.TableInfo, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +155,7 @@ func (c *MySQLConnector) ListTables(ctx context.Context, p domain.ConnectionProf
 }
 
 func (c *MySQLConnector) DescribeTable(ctx context.Context, p domain.ConnectionProfile, password string, database string, table string) (ports.TableDescription, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return ports.TableDescription{}, err
 	}
@@ -191,7 +191,7 @@ func (c *MySQLConnector) DescribeTable(ctx context.Context, p domain.ConnectionP
 }
 
 func (c *MySQLConnector) ListColumns(ctx context.Context, p domain.ConnectionProfile, password string, database string) ([]ports.ColumnRef, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +220,7 @@ func (c *MySQLConnector) ListColumns(ctx context.Context, p domain.ConnectionPro
 }
 
 func (c *MySQLConnector) GetTableDDL(ctx context.Context, p domain.ConnectionProfile, password string, database string, table string) (string, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return "", err
 	}
@@ -328,7 +328,19 @@ func (c *MySQLConnector) ExecuteQueryStream(
 		}
 	}
 
+	finish, err := c.boundRead(ctx, db, conn, threadID, query)
+	if err != nil {
+		return 0, err
+	}
+	defer finish()
+
 	rowsAffected, err := adapters.ExecuteStatelessQuery(ctx, conn, query, onHeader, onRow)
+	if _, bounded := ports.SQLReadBudgetFrom(ctx); bounded {
+		var serverError *mysqlDriver.MySQLError
+		if errors.As(err, &serverError) && serverError.Number == 3024 {
+			return 0, ports.ErrSQLReadTimeout
+		}
+	}
 	return rowsAffected, c.normalizeError(err)
 }
 
@@ -418,7 +430,7 @@ func (c *MySQLConnector) CancelSession(ctx context.Context, p domain.ConnectionP
 	}
 	defer db.Close()
 
-	_, err = db.ExecContext(ctx, fmt.Sprintf("KILL QUERY %d", sessionID))
+	err = killQuery(ctx, db, sessionID)
 	return c.normalizeError(err)
 }
 
@@ -565,7 +577,7 @@ func (c *MySQLConnector) GetSchemaGraph(ctx context.Context, p domain.Connection
 }
 
 func (c *MySQLConnector) ListForeignKeys(ctx context.Context, p domain.ConnectionProfile, password string, database string, table string) ([]ports.ForeignKey, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +604,7 @@ func (c *MySQLConnector) ListForeignKeys(ctx context.Context, p domain.Connectio
 // ListIndexes returns the table's indexes, one entry per index with its columns
 // in order. PRIMARY is reported with Primary=true.
 func (c *MySQLConnector) ListIndexes(ctx context.Context, p domain.ConnectionProfile, password string, database string, table string) ([]ports.Index, error) {
-	db, err := c.connect(ctx, p, password, database)
+	db, err := c.connectRead(ctx, p, password, database)
 	if err != nil {
 		return nil, err
 	}

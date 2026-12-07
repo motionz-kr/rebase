@@ -17,10 +17,12 @@ interface Props {
   connName: string;
   initialEnabled: boolean;
   initialWriteMode?: string;
+  initialReadTimeoutSeconds?: number;
   initialAllowedDatabases?: string;
   initialAllowedSchemas?: string;
   initialAllowedTables?: string;
   onOpenActivity?: () => void;
+  onReadTimeoutSaved?: () => void;
   onSaved?: (settings: { enabled: boolean; exposure: string; scope: McpAccessScope; writeMode: string }) => void;
 }
 
@@ -31,10 +33,12 @@ export const McpConnectPanel: React.FC<Props> = ({
   connName,
   initialEnabled,
   initialWriteMode,
+  initialReadTimeoutSeconds,
   initialAllowedDatabases,
   initialAllowedSchemas,
   initialAllowedTables,
   onOpenActivity,
+  onReadTimeoutSaved,
   onSaved,
 }) => {
   const [enabled, setEnabled] = useState(initialEnabled);
@@ -51,6 +55,9 @@ export const McpConnectPanel: React.FC<Props> = ({
   );
   const [scopeSaving, setScopeSaving] = useState(false);
   const [scopeMsg, setScopeMsg] = useState<string | null>(null);
+  const [readTimeout, setReadTimeout] = useState(initialReadTimeoutSeconds?.toString() ?? '');
+  const [readTimeoutMsg, setReadTimeoutMsg] = useState<string | null>(null);
+  const [readTimeoutSaving, setReadTimeoutSaving] = useState(false);
   const [activity, setActivity] = useState<McpActivityEvent[]>([]);
   const [activityLoading, setActivityLoading] = useState(true);
 
@@ -115,6 +122,26 @@ export const McpConnectPanel: React.FC<Props> = ({
     }
   };
 
+  const saveReadTimeout = async () => {
+    const seconds = readTimeout === '' ? 30 : Number(readTimeout);
+    if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 2147483) {
+      setReadTimeoutMsg('1초 이상 2,147,483초 이하의 정수를 입력하세요.');
+      return;
+    }
+    setReadTimeoutSaving(true);
+    try {
+      const res = await window.electronAPI.mcpSetSettings(connId, enabled, 'unrestricted', undefined, undefined, seconds);
+      setReadTimeoutMsg(res.success ? '읽기 실행 상한을 저장했습니다.' : res.error || '읽기 실행 상한 저장 실패');
+      if (res.success) onReadTimeoutSaved?.();
+    } catch {
+      setReadTimeoutMsg('읽기 실행 상한을 저장하지 못했습니다.');
+    } finally {
+      setReadTimeoutSaving(false);
+    }
+  };
+
+  const settingsSaving = saving || scopeSaving || readTimeoutSaving;
+
   const snippet = enginePath ? buildJsonSnippet(enginePath) : '';
   const copy = async () => {
     await navigator.clipboard.writeText(snippet);
@@ -129,7 +156,7 @@ export const McpConnectPanel: React.FC<Props> = ({
         <span>AI 클라이언트 연결 (MCP){connName ? ` · ${connName}` : ''}</span>
       </div>
       <label className="mcp-toggle">
-        <input type="checkbox" checked={enabled} onChange={onToggle} disabled={saving} />
+        <input type="checkbox" checked={enabled} onChange={onToggle} disabled={settingsSaving} />
         <span>이 연결을 외부 AI 클라이언트에 노출</span>
       </label>
 
@@ -169,6 +196,29 @@ export const McpConnectPanel: React.FC<Props> = ({
           </p>
 
           <div className="mcp-scope">
+            <label className="mcp-field">
+              <span>읽기 실행 상한 (초)</span>
+              <input
+                type="number"
+                min="1"
+                max="2147483"
+                step="1"
+                placeholder="30"
+                value={readTimeout}
+                onChange={(event) => {
+                  setReadTimeout(event.target.value);
+                  setReadTimeoutMsg(null);
+                }}
+                disabled={settingsSaving}
+              />
+            </label>
+            <button type="button" className="btn btn-secondary btn-xs" onClick={() => void saveReadTimeout()} disabled={settingsSaving}>
+              {readTimeoutSaving ? '저장 중…' : '읽기 실행 상한 저장'}
+            </button>
+            {readTimeoutMsg && <p className="mcp-note" role="status">{readTimeoutMsg}</p>}
+          </div>
+
+          <div className="mcp-scope">
             <div className="mcp-snippet-head"><span>쓰기 정책</span></div>
             <label className="mcp-field">
               <span>외부 AI 쓰기 실행</span>
@@ -184,13 +234,13 @@ export const McpConnectPanel: React.FC<Props> = ({
             {writeMode === 'full_access' && (
               <p className="mcp-note">완전 허용은 외부 AI 클라이언트의 INSERT/UPDATE/DELETE 및 DDL을 승인 없이 즉시 실행합니다. 연결의 읽기 전용 설정과 MCP 접근 허용 범위는 계속 적용됩니다.</p>
             )}
-            <button className="btn btn-secondary btn-xs" onClick={() => void saveScope()} disabled={scopeSaving}>{scopeSaving ? '저장 중…' : '쓰기 정책 저장'}</button>
+            <button className="btn btn-secondary btn-xs" onClick={() => void saveScope()} disabled={settingsSaving}>{scopeSaving ? '저장 중…' : '쓰기 정책 저장'}</button>
           </div>
 
           <div className="mcp-scope">
             <div className="mcp-snippet-head">
               <span>접근 허용 범위</span>
-              <button className="btn btn-secondary btn-xs" onClick={() => void saveScope()} disabled={scopeSaving}>
+              <button className="btn btn-secondary btn-xs" onClick={() => void saveScope()} disabled={settingsSaving}>
                 {scopeSaving ? '저장 중…' : '범위 저장'}
               </button>
             </div>
@@ -243,7 +293,7 @@ export const McpConnectPanel: React.FC<Props> = ({
               <div className="mcp-activity-list">
                 {activity.slice(0, 8).map((event) => (
                   <div className="mcp-activity-row" data-event={event.event} data-tool={event.tool || undefined} key={event.id}>
-                <span className={`mcp-activity-status ${event.status}`}>{event.status === 'success' ? '성공' : '실패'}</span>
+                <span className={`mcp-activity-status ${event.status}`}>{event.status === 'cancelled' ? '취소' : event.status === 'success' ? '성공' : '실패'}</span>
                 <span>{activityLabel[event.event] ?? event.event}{event.tool ? ` · ${event.tool}` : ''}</span>
                 <time dateTime={event.createdAt}>{new Date(event.createdAt).toLocaleString()}</time>
                 {event.error && <span className="mcp-activity-error">{event.error}</span>}
