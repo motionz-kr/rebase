@@ -143,9 +143,7 @@ func (h *AgentHandler) getConnector(driver string) (ports.SQLConnector, error) {
 	}
 }
 
-// SetMCPConnection toggles per-connection MCP exposure + data-exposure and,
-// when supplied, the engine-enforced database/schema/table scope.
-// POST /mcp/connection {profileId, enabled, dataExposure, scope?}
+// SetMCPConnection updates the profile's external MCP settings.
 func (h *AgentHandler) SetMCPConnection() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !h.checkToken(r) {
@@ -153,25 +151,19 @@ func (h *AgentHandler) SetMCPConnection() http.Handler {
 			return
 		}
 		var b struct {
-			ProfileID    string                 `json:"profileId"`
-			Enabled      bool                   `json:"enabled"`
-			DataExposure string                 `json:"dataExposure"`
-			WriteMode    string                 `json:"writeMode"`
-			Scope        *domain.MCPAccessScope `json:"scope"`
+			ProfileID          string                 `json:"profileId"`
+			Enabled            bool                   `json:"enabled"`
+			WriteMode          string                 `json:"writeMode"`
+			Scope              *domain.MCPAccessScope `json:"scope"`
+			ReadTimeoutSeconds *int                   `json:"readTimeoutSeconds"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
 			http.Error(w, "invalid request body", http.StatusBadRequest)
 			return
 		}
-		if err := h.service.SetMCPConnectionSettings(r.Context(), b.ProfileID, b.Enabled, b.DataExposure, b.WriteMode); err != nil {
+		if err := h.service.SetMCPConnectionSettings(r.Context(), b.ProfileID, b.Enabled, b.WriteMode, b.Scope, b.ReadTimeoutSeconds); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
-		}
-		if b.Scope != nil {
-			if err := h.service.SetMCPAccessScope(r.Context(), b.ProfileID, *b.Scope); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})

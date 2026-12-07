@@ -45,14 +45,15 @@ type ConnectionProfile struct {
 	// "mongodb+srv://..."). When set it takes precedence over host/port.
 	ConnectionURI string `json:"connectionUri"`
 	// MCP exposure for external AI clients (off by default).
-	McpEnabled          bool      `json:"mcpEnabled"`
-	McpDataExposure     string    `json:"mcpDataExposure"`     // legacy compatibility field; MCP results are always unrestricted
-	McpWriteMode        string    `json:"mcpWriteMode"`        // disabled | approval_required | full_access
-	McpAllowedDatabases string    `json:"mcpAllowedDatabases"` // JSON string[]; empty = legacy unrestricted
-	McpAllowedSchemas   string    `json:"mcpAllowedSchemas"`   // JSON string[]; empty = legacy unrestricted
-	McpAllowedTables    string    `json:"mcpAllowedTables"`    // JSON string[]; empty = legacy unrestricted
-	CreatedAt           time.Time `json:"createdAt"`
-	UpdatedAt           time.Time `json:"updatedAt"`
+	McpEnabled            bool      `json:"mcpEnabled"`
+	McpDataExposure       string    `json:"mcpDataExposure"` // legacy compatibility field; MCP results are always unrestricted
+	McpWriteMode          string    `json:"mcpWriteMode"`    // disabled | approval_required | full_access
+	McpReadTimeoutSeconds *int      `json:"mcpReadTimeoutSeconds,omitempty"`
+	McpAllowedDatabases   string    `json:"mcpAllowedDatabases"` // JSON string[]; empty = legacy unrestricted
+	McpAllowedSchemas     string    `json:"mcpAllowedSchemas"`   // JSON string[]; empty = legacy unrestricted
+	McpAllowedTables      string    `json:"mcpAllowedTables"`    // JSON string[]; empty = legacy unrestricted
+	CreatedAt             time.Time `json:"createdAt"`
+	UpdatedAt             time.Time `json:"updatedAt"`
 }
 
 // DomainBindingMap parses DomainBindings JSON into a role→column map. Invalid or
@@ -105,6 +106,9 @@ func (p ConnectionProfile) DomainGlossaryEntries() []DomainEntry {
 }
 
 func (p ConnectionProfile) Validate() error {
+	if err := ValidateMCPReadTimeout(p.McpReadTimeoutSeconds); err != nil {
+		return err
+	}
 	if err := p.ValidateConnectionRoute(); err != nil {
 		return err
 	}

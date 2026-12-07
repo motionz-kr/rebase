@@ -57,7 +57,7 @@ func newProfileRepo(t *testing.T) *SQLiteProfileRepository {
 			Checksum: "profiles-v1",
 		},
 	}
-	migrations = append(migrations, SSMProfileMigration, SSHProfileMigration, GCPCloudSQLProfileMigration)
+	migrations = append(migrations, SSMProfileMigration, SSHProfileMigration, GCPCloudSQLProfileMigration, MCPReadTimeoutMigration)
 	if err := runner.Run(migrations); err != nil {
 		t.Fatalf("failed to run profiles migration: %v", err)
 	}

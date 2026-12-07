@@ -161,6 +161,16 @@ Every SQL database tool requires the `connectionId` returned by `list_connection
 database tools may also accept a `database` argument to select another exact
 allowed database within that profile. A policy tool advertised for one profile
 can return “not enabled for selected connection” on another.
+
+Each MCP read has a 30-second default for the whole tool call, including tools
+that send multiple SQL statements. Set a positive limit in the connection's
+MCP settings. The unified server picks up the saved value on the next call.
+On MySQL and PostgreSQL the engine sets a statement limit and cancels the
+calling connection's query on timeout or client cancellation. A timeout tells
+the client to retry with narrower filters and reports if cancellation could not
+be confirmed. Query cancellation and session limits use the existing database
+account and route.
+
 `propose_write` remains proposal-only unless that profile uses approval mode and
 the user approves the request in the Rebase activity view.
 

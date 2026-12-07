@@ -4373,6 +4373,7 @@
   margin: 0;
 }
 .mcp-field select,
+.mcp-field input,
 .mcp-field textarea {
   text-transform: none;
   font-weight: 400;

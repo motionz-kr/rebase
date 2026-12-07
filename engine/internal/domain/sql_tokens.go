@@ -9,6 +9,10 @@ import (
 // replacing quoted strings/identifiers with an opaque token. It does not parse
 // SQL or grant permission. complete is false for ambiguous or unfinished input.
 func SQLTokens(query string) (tokens []string, complete bool) {
+	return sqlTokens(query, nil)
+}
+
+func sqlTokens(query string, mysqlHint func(string)) (tokens []string, complete bool) {
 	r := []rune(query)
 	complete = true
 	for i := 0; i < len(r); {
@@ -17,7 +21,11 @@ func SQLTokens(query string) (tokens []string, complete bool) {
 			i++
 			continue
 		}
-		if c == '-' && i+1 < len(r) && r[i+1] == '-' {
+		lineComment := c == '-' && i+1 < len(r) && r[i+1] == '-'
+		if mysqlHint != nil {
+			lineComment = c == '#' || (lineComment && i+2 < len(r) && r[i+2] <= ' ')
+		}
+		if lineComment {
 			i += 2
 			for i < len(r) && r[i] != '\n' && r[i] != '\r' {
 				i++
@@ -26,6 +34,7 @@ func SQLTokens(query string) (tokens []string, complete bool) {
 		}
 		if c == '/' && i+1 < len(r) && r[i+1] == '*' {
 			i += 2
+			start := i
 			// MySQL executable comments are SQL, not ordinary comments. Never
 			// grant read-only classification by hiding their contents.
 			if i < len(r) && (r[i] == '!' || (r[i] == 'M' && i+1 < len(r) && r[i+1] == '!')) {
@@ -46,10 +55,12 @@ func SQLTokens(query string) (tokens []string, complete bool) {
 			}
 			if depth != 0 {
 				complete = false
+			} else if mysqlHint != nil && r[start] == '+' {
+				mysqlHint(string(r[start+1 : i-2]))
 			}
 			continue
 		}
-		if c == '\'' || c == '"' || c == '`' || c == '[' {
+		if c == '\'' || c == '"' || c == '`' || (c == '[' && mysqlHint == nil) {
 			end := c
 			if c == '[' {
 				end = ']'
@@ -84,7 +95,7 @@ func SQLTokens(query string) (tokens []string, complete bool) {
 		}
 		// PostgreSQL dollar-quoted bodies can contain quotes, comments and
 		// semicolons verbatim. A $1 parameter is not a quote delimiter.
-		if c == '$' {
+		if c == '$' && mysqlHint == nil {
 			end := i + 1
 			for end < len(r) && (unicode.IsLetter(r[end]) || r[end] == '_' || (end > i+1 && unicode.IsDigit(r[end]))) {
 				end++

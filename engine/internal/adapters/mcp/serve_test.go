@@ -10,6 +10,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/smlee/database-local-engine/engine/internal/agent"
+	"github.com/smlee/database-local-engine/engine/internal/domain"
 )
 
 type observedReader struct {
@@ -88,5 +91,70 @@ func TestServePropagatesOutputFailure(t *testing.T) {
 	input := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
 	if err := newServer().Serve(context.Background(), input, failedWriter{failure}); !errors.Is(err, failure) {
 		t.Fatal(err)
+	}
+}
+
+type blockingSQL struct {
+	fakeSQL
+	started chan struct{}
+}
+
+func (c blockingSQL) ExecuteQueryStream(ctx context.Context, _ domain.ConnectionProfile, _, _ string, _ bool, _ func(int64), _ func([]string) error, _ func([]any) error) (int64, error) {
+	close(c.started)
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func TestServeCancelsActiveRead(t *testing.T) {
+	for _, disconnect := range []bool{false, true} {
+		name := "notification"
+		if disconnect {
+			name = "EOF"
+		}
+		t.Run(name, func(t *testing.T) {
+			in, input := io.Pipe()
+			defer in.Close()
+			defer input.Close()
+			out, output := io.Pipe()
+			defer out.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			started := make(chan struct{})
+			registry := agent.NewSQLRegistryWithMCPWrites(blockingSQL{started: started}, domain.ConnectionProfile{}, "", "devdb", agent.MCPWriteConfig{})
+			server := NewServer(registry)
+			activity := &fakeActivity{}
+			server.SetActivity(activity, "default", "test")
+			done := make(chan error, 1)
+			go func() {
+				defer output.Close()
+				done <- server.Serve(ctx, in, output)
+			}()
+			_, _ = io.WriteString(input, `{"jsonrpc":"2.0","id":"one","method":"tools/call","params":{"name":"run_select","arguments":{"sql":"SELECT 1"}}}`+"\n")
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("read never started")
+			}
+			if disconnect {
+				_ = input.Close()
+			} else {
+				_, _ = io.WriteString(input, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"one"}}`+"\n")
+				_, _ = io.WriteString(input, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n")
+			}
+			var response rpcResponse
+			if err := json.NewDecoder(out).Decode(&response); err != nil {
+				t.Fatal(err)
+			}
+			if !disconnect && (response.ID == nil || string(*response.ID) != "2") {
+				t.Fatalf("cancelled request should not reply: %+v", response)
+			}
+			_ = input.Close()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if len(activity.events) != 2 || activity.events[0].Status != "cancelled" {
+				t.Fatalf("expected cancelled tool record and session end, got %+v", activity.events)
+			}
+		})
 	}
 }

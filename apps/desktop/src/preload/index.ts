@@ -64,8 +64,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentCliStatus: (tool: string) => ipcRenderer.invoke('agent-cli-status', tool),
   agentCliLogin: (tool: string) => ipcRenderer.invoke('agent-cli-login', tool),
   mcpEnginePath: () => ipcRenderer.invoke('mcp-engine-path'),
-  mcpSetSettings: (profileId: string, enabled: boolean, dataExposure: string, scope?: unknown, writeMode?: string) =>
-    ipcRenderer.invoke('mcp-set-settings', profileId, enabled, dataExposure, scope, writeMode),
+  mcpSetSettings: (profileId: string, enabled: boolean, dataExposure: string, scope?: unknown, writeMode?: string, readTimeoutSeconds?: number) =>
+    ipcRenderer.invoke('mcp-set-settings', profileId, enabled, dataExposure, scope, writeMode, readTimeoutSeconds),
   mcpDetectClients: () => ipcRenderer.invoke('mcp-detect-clients'),
   mcpAutoconnect: (clientId: string) => ipcRenderer.invoke('mcp-autoconnect', clientId),
   mcpServersList: (workspaceId: string) => ipcRenderer.invoke('mcp-servers-list', workspaceId),

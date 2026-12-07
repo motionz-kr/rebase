@@ -946,13 +946,13 @@ app.whenReady().then(() => {
     const res = applyClient(clientId, 'rebase-databases', { command: binaryPath, args: ['-mcp', 'all'] });
     return res.ok ? { success: true, data: { path: res.path, backup: res.backup } } : { success: false, error: res.error };
   });
-  ipcMain.handle('mcp-set-settings', (_event, profileId: string, enabled: boolean, dataExposure: string, scope?: unknown, writeMode?: string) => {
+  ipcMain.handle('mcp-set-settings', (_event, profileId: string, enabled: boolean, dataExposure: string, scope?: unknown, writeMode?: string, readTimeoutSeconds?: number) => {
     return new Promise((resolve) => {
       if (!engineManager || engineManager.getPort() === null) {
         resolve({ success: false, error: 'Engine not started' });
         return;
       }
-      const payload = JSON.stringify({ profileId, enabled, dataExposure, writeMode, ...(scope ? { scope } : {}) });
+      const payload = JSON.stringify({ profileId, enabled, dataExposure, writeMode, readTimeoutSeconds, ...(scope ? { scope } : {}) });
       const req = http.request(
         {
           host: '127.0.0.1',
