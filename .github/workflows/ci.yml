@@ -5,7 +5,8 @@ name: CI
 # handled by the Release workflow (release-please + build), and every change
 # reaches main through a PR that already passed these checks, so re-running on
 # the merge commit would just duplicate work (and run alongside Release).
-# (Integration + E2E tests need live databases, so they run locally — see AGENTS.md.)
+# The desktop smoke tests use an isolated SQLite database. External database
+# integration tests still run locally — see AGENTS.md.
 on:
   pull_request:
 
@@ -26,7 +27,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
           cache: pnpm
 
       - name: Set up Go
@@ -43,6 +44,11 @@ jobs:
       - name: Unit tests (renderer)
         run: pnpm --filter renderer test
 
+      - name: Unit tests (desktop and release scripts)
+        run: |
+          pnpm --filter desktop test
+          node --test apps/desktop/scripts/*.test.cjs
+
       - name: Vet + compile the Go engine
         run: |
           go vet ./...
@@ -52,3 +58,30 @@ jobs:
         run: |
           pnpm --filter renderer build
           pnpm --filter desktop build
+
+  desktop-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 8.15.9
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Run Electron smoke, IPC and SQLite tests
+        run: pnpm --filter desktop test:e2e smoke.spec.ts renderer-security.spec.ts query-cte-results.spec.ts --grep-invert "MySQL displays CTE results"

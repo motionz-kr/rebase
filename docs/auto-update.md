@@ -47,6 +47,10 @@ Config: `release-please-config.json` + `.release-please-manifest.json`
   from the DMG. DMG creation is retried on the GitHub runner but remains
   best-effort because `hdiutil` can fail for infrastructure reasons; a DMG
   failure must not remove the macOS zip or `latest-mac.yml` from the release.
+- Electron 45 requires macOS 13 or later. The app bundle declares that floor,
+  and the release job sets `minimumSystemVersion: 22.0.0` (Darwin 22) in
+  `latest-mac.yml` before uploading it after the installers. Existing clients
+  on older macOS versions then skip the incompatible update.
 - Manual fallback: `workflow_dispatch` on the Release workflow re-runs
   release-please (it only creates a release if there are releasable commits).
   Its `platform` choice applies if that run creates a new release as well as to
@@ -65,16 +69,8 @@ Config: `release-please-config.json` + `.release-please-manifest.json`
 
 - **Windows:** true in-app self-update (NSIS). Unsigned builds trigger a
   SmartScreen warning until a Windows code-signing certificate is added.
-- **macOS (unsigned):** Squirrel.Mac rejects unsigned updates, so the app
-  **cannot self-install**. The **업데이트** button instead opens the Releases
-  download page so the user grabs the new `.dmg`.
-
-  To enable true macOS self-update later:
-  1. Obtain an Apple Developer ID Application certificate.
-  2. Add the signing secrets to CI and enable notarization (drop
-     `CSC_IDENTITY_AUTO_DISCOVERY=false`).
-  3. Set `MAC_SELF_UPDATE = true` in
-     `apps/desktop/src/main/updatePolicy.ts`.
+- **macOS:** CI signs and notarizes public builds for Squirrel.Mac self-update.
+  Local ad-hoc builds require manual replacement.
 
 ## How it works (code map)
 
@@ -99,5 +95,4 @@ Config: `release-please-config.json` + `.release-please-manifest.json`
 `electron-updater` only runs in a packaged app, so in dev the check is a no-op.
 The renderer UI is verified by injecting simulated events through the dev-only
 `window.electronAPI.updateSimulate(status)` hook (guarded by `!app.isPackaged`).
-Real download/install is verified post-release on Windows; macOS true
-self-update stays disabled until signing.
+Verify real download and installation on Windows and on a signed macOS build.

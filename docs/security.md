@@ -125,8 +125,14 @@ Electron renderer는 제한된 preload API만 사용한다.
 
 - `nodeIntegration: false`
 - `contextIsolation: true`
-- `sandbox: true`를 목표로 한다.
+- `sandbox: true`
 - preload는 필요한 API만 `contextBridge`로 노출한다.
+
+Electron main은 현재 Rebase 창의 최상위 프레임이 지정된 앱 문서를 로드한 경우에만
+권한이 있는 IPC 요청을 받는다. 다른 문서로의 이동과 리디렉션을 취소하고,
+취소할 수 없는 이동이 완료되면 지정된 앱 문서로 돌아간다. 새 Electron 창은
+만들지 않는다. HTTP(S) 링크는 기본 브라우저로,
+`mailto:` 링크는 기본 이메일 앱으로 전달한다.
 
 Renderer에 노출하지 않는 것:
 

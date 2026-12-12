@@ -44,6 +44,6 @@ export async function typeQuery(win: Page, sql: string) {
   const editor = win.locator('.conn-panel .monaco-editor').first();
   await editor.click();
   await win.keyboard.press('ControlOrMeta+a');
-  await win.keyboard.type(sql);
+  await win.keyboard.insertText(sql);
   await win.keyboard.press('Escape');
 }

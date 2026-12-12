@@ -1,7 +1,6 @@
 import { test, expect } from './fixtures';
 import { connectMySql, typeQuery } from './helpers';
 import { MYSQL, isPortOpen } from './dbProbe';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,7 +37,7 @@ test('SQLite displays CTE and quoted SQL results in Read-only, Write Auto and Ma
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rebase-cte-'));
   try {
     const database = path.join(dir, 'cte.db');
-    execFileSync('sqlite3', [database, 'VACUUM;']);
+    fs.writeFileSync(database, '');
     await win.getByRole('button', { name: '새 연결', exact: true }).click();
     const form = win.locator('.conn-form');
     await form.locator('select').first().selectOption('sqlite');

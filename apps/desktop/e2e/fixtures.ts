@@ -98,7 +98,8 @@ export const test = base.extend<Fixtures>({
   app: async ({ launchEnv }, use) => {
     const desktopRoot = path.resolve(__dirname, '..');
     const mainEntry = path.join(desktopRoot, 'dist', 'main', 'index.js');
-    const enginePath = path.join(desktopRoot, 'bin', 'app-engine');
+    const engineExecutable = process.platform === 'win32' ? 'app-engine.exe' : 'app-engine';
+    const enginePath = path.join(desktopRoot, 'bin', engineExecutable);
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-e2e-'));
     const app = await electron.launch({
       args: [mainEntry, `--user-data-dir=${userDataDir}`],

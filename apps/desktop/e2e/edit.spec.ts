@@ -28,6 +28,15 @@ test.describe('MySQL edit flow', () => {
   test('edit a cell in the grid and save persists to MySQL', async ({ firstWindow: win }) => {
     await connectMySql(win);
 
+    // New profiles start with all schemas hidden. Show only the test database.
+    await win.locator('.conn-row .icon-btn[title="Edit profile"]').click();
+    await win.locator('.conn-modal-tabs .seg-tab').filter({ hasText: '스키마' }).click();
+    const schema = win.locator('.ctp-tree .tree-node').filter({ hasText: MYSQL.database }).first();
+    const checkbox = schema.locator('input[type="checkbox"]').first();
+    await checkbox.click();
+    await expect(checkbox).toBeChecked();
+    await win.locator('.conn-modal .modal-head .icon-btn').click();
+
     // Open the throwaway table's data view. The default DB may already be
     // expanded — only click to expand when the table row isn't showing yet
     // (an unconditional click would collapse it and hide the table).

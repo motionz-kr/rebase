@@ -47,7 +47,7 @@ test.describe('query tab persistence and session manager', () => {
     await expect(manager).toContainText('E2E SQLite query tabs');
     await expect(manager.getByTestId('session-manager-client')).toHaveCount(2);
     await expect(manager.getByTestId('session-manager-client').nth(0)).toContainText(databaseName);
-    await expect(manager.getByTestId('session-manager-client').nth(1)).toContainText('실행별 전용 연결');
+    await expect(manager.getByTestId('session-manager-client').nth(1)).toContainText('아직 연결되지 않음');
     await manager.getByRole('button', { name: '세션 관리 닫기' }).click();
 
     // Disconnecting unmounts the editor; the durable tab snapshot must survive

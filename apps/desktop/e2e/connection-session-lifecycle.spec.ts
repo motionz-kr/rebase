@@ -69,8 +69,16 @@ test.describe('connection session lifecycle', () => {
     await expect(win.locator('.conn-panel .editor-toolbar')).toBeVisible({ timeout: 20_000 });
 
     await typeQuery(win, 'WITH RECURSIVE numbers(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM numbers WHERE value < 100000000) SELECT value FROM numbers;');
-    await win.locator('.editor-toolbar .btn-primary').click();
-    await expect(win.locator('.editor-toolbar .btn-danger')).toBeVisible({ timeout: 15_000 });
+    // The preview can finish at 1,000 rows before click() returns. Observe
+    // the running state from the first animation frame of the query.
+    await Promise.all([
+      win.waitForFunction(
+        () => document.querySelector<HTMLElement>('.editor-toolbar .btn-danger')?.offsetWidth,
+        undefined,
+        { timeout: 15_000 },
+      ),
+      win.locator('.editor-toolbar .btn-primary').click(),
+    ]);
     await connection.locator('button[title="Disconnect"]').click({ force: true });
     // Manual mode is restored with the query tab, so a running query may leave
     // an active dedicated session that must be rolled back before disconnect.
