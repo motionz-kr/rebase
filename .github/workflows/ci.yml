@@ -83,5 +83,8 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - name: Verify SQLite file paths and metadata initialization
+        run: go test ./engine/internal/adapters/sqlite -run "TestSQLiteFileDSN|TestMetadataDatabaseConfiguresEveryConnectionAndRunsMigrations|TestSQLite_TestConnection"
       - name: Run Electron smoke, IPC and SQLite tests
+        timeout-minutes: 6
         run: pnpm --filter desktop test:e2e smoke.spec.ts renderer-security.spec.ts query-cte-results.spec.ts --grep-invert "MySQL displays CTE results"

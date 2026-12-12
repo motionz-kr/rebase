@@ -124,7 +124,15 @@ export const test = base.extend<Fixtures>({
         await new Promise<void>((resolve) => {
           const timeout = setTimeout(resolve, 2000);
           child.once('exit', () => { clearTimeout(timeout); resolve(); });
-          child.kill('SIGKILL');
+          // Playwright launches through cmd.exe on Windows. Killing only the
+          // shell leaves Electron holding locks in this test's profile.
+          if (process.platform === 'win32' && child.pid) {
+            execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              timeout: CMD_TIMEOUT_MS, stdio: 'ignore',
+            });
+          } else {
+            child.kill('SIGKILL');
+          }
         });
       }
     } catch {

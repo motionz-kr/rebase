@@ -8,6 +8,15 @@ import (
 	"path/filepath"
 )
 
+func sqliteFileDSN(path string, values url.Values) string {
+	// SQLite accepts file:///C:/... but treats the drive in file://C:/... as a host.
+	path = filepath.ToSlash(path)
+	if len(path) >= 3 && path[1:3] == ":/" {
+		path = "/" + path
+	}
+	return (&url.URL{Scheme: "file", Path: path, RawQuery: values.Encode()}).String()
+}
+
 // OpenMetadataDatabase configures only the engine-owned metadata store. User
 // SQLite connections and authored SQL retain their own transaction settings.
 func OpenMetadataDatabase(ctx context.Context, path string) (*sql.DB, error) {
@@ -17,7 +26,7 @@ func OpenMetadataDatabase(ctx context.Context, path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve metadata path: %w", err)
 	}
-	dsn := (&url.URL{Scheme: "file", Path: absolute, RawQuery: values.Encode()}).String()
+	dsn := sqliteFileDSN(absolute, values)
 	if path == ":memory:" {
 		dsn = "file::memory:?" + values.Encode()
 	}
