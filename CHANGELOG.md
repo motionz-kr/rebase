@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.40.6](https://github.com/motionz-kr/rebase/compare/v0.40.5...v0.40.6) (2026-12-12)
+
+**macOS 사용자는 업데이트 전에 확인해 주세요.** 이번 버전은 Apple Silicon Mac에서 macOS 13 이상이 필요합니다. macOS 12에서는 새 버전이 자동으로 제공되지 않습니다.
+
+### Bug Fixes
+
+* Electron을 45.7.0으로 업데이트하고 Rebase의 메인 창에서만 앱 기능을 호출할 수 있도록 제한했습니다. ([#248](https://github.com/motionz-kr/rebase/pull/248))
+* Windows에서 드라이브 문자가 포함된 SQLite 파일을 열거나 앱의 연결 정보를 불러오지 못하던 문제를 수정했습니다. ([52da08a](https://github.com/motionz-kr/rebase/commit/52da08abeeecb6d101ab639593a4feaf8ee31abb))
+
 ## [0.40.5](https://github.com/motionz-kr/rebase/compare/v0.40.4...v0.40.5) (2026-12-07)
 
 
