@@ -2,11 +2,23 @@ package sqlite
 
 import (
 	"context"
+	"net/url"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestSQLiteFileDSN(t *testing.T) {
+	for _, tc := range []struct{ path, want string }{
+		{filepath.FromSlash("C:/Users/test name/data#1.db"), "file:///C:/Users/test%20name/data%231.db?mode=ro"},
+		{"/tmp/db ?#.sqlite", "file:///tmp/db%20%3F%23.sqlite?mode=ro"},
+	} {
+		if got := sqliteFileDSN(tc.path, url.Values{"mode": {"ro"}}); got != tc.want {
+			t.Errorf("sqliteFileDSN(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
 
 func TestMetadataDatabaseSupportsReaderWriterOverlap(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

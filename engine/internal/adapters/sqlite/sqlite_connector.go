@@ -38,7 +38,7 @@ func (c *SQLiteConnector) open(p domain.ConnectionProfile, readOnly bool) (*sql.
 	if readOnly || p.ReadOnly {
 		v.Set("mode", "ro")
 	}
-	dsn := (&url.URL{Scheme: "file", Path: p.Database, RawQuery: v.Encode()}).String()
+	dsn := sqliteFileDSN(p.Database, v)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, c.normalizeError(err)

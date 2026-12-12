@@ -21,6 +21,8 @@ export default defineConfig({
     strictPort: true,
   },
   resolve: {
+    // Monaco ships its own DOMPurify copy, separate from the npm dependency.
+    alias: { './dompurify/dompurify.js': 'dompurify' },
     dedupe: ['react', 'react-dom'],
   },
 })

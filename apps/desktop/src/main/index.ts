@@ -4,11 +4,13 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as crypto from 'crypto';
 import * as readline from 'readline';
+import { pathToFileURL } from 'url';
 import { execFile, spawn } from 'child_process';
 import { EngineManager } from './engine_manager';
 import { connectionErrorMessage } from './connectionErrorMessage';
 import { UpdateService } from './updateService';
 import { detectClients, applyClient } from './mcpClients';
+import { externalLinkURL, isAppRendererURL } from './rendererSecurity';
 import isDev from 'electron-is-dev';
 import {
   type ThemeSource,
@@ -68,11 +70,33 @@ process.on('SIGTERM', () => {
 const handshakePath = path.join(app.getPath('temp'), `db-handshake-${crypto.randomUUID()}.json`);
 // ENGINE_BINARY_PATH lets tests (and unusual deploys) point at an explicit
 // engine binary; otherwise resolve relative to the dev tree or packaged resources.
+const engineExecutable = process.platform === 'win32' ? 'app-engine.exe' : 'app-engine';
 const binaryPath = process.env.ENGINE_BINARY_PATH
   ? process.env.ENGINE_BINARY_PATH
   : isDev
-  ? path.join(__dirname, '..', '..', 'bin', 'app-engine')
-  : path.join(process.resourcesPath, 'bin', 'app-engine');
+  ? path.join(__dirname, '..', '..', 'bin', engineExecutable)
+  : path.join(process.resourcesPath, 'bin', engineExecutable);
+
+const rendererURL = isDev
+  ? 'http://localhost:5173/'
+  : pathToFileURL(
+      path.join(
+        app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..', '..', '..'),
+        'renderer', 'dist', 'index.html',
+      ),
+    ).href;
+
+function handleAppIPC(channel: string, listener: Parameters<typeof ipcMain.handle>[1]): void {
+  ipcMain.handle(channel, (event, ...args) => {
+    const contents = mainWindow?.webContents;
+    const frame = event.senderFrame;
+    if (!contents || event.sender !== contents || !frame || frame !== contents.mainFrame ||
+        !isAppRendererURL(frame.url, rendererURL)) {
+      throw new Error('IPC request rejected: untrusted renderer');
+    }
+    return listener(event, ...args);
+  });
+}
 
 async function checkGoEngineHealth(port: number, token: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -197,18 +221,35 @@ function createWindow() {
     app.dock?.setIcon(iconPath);
   }
 
+  const window = mainWindow;
+  const contents = window.webContents;
+  contents.on('will-frame-navigate', (event) => event.preventDefault());
+  contents.on('will-navigate', (event) => event.preventDefault());
+  contents.on('will-redirect', (event) => event.preventDefault());
+  contents.on('did-navigate', (_event, url) => {
+    // Some renderer-initiated navigations complete without a cancellable event.
+    if (!isAppRendererURL(url, rendererURL)) {
+      void window.loadURL(rendererURL);
+    }
+  });
+  contents.setWindowOpenHandler(({ url }) => {
+    const externalURL = externalLinkURL(url);
+    if (externalURL && isAppRendererURL(contents.mainFrame.url, rendererURL)) {
+      void shell.openExternal(externalURL).catch(() => {
+        console.error('Could not open an external link.');
+      });
+    }
+    return { action: 'deny' };
+  });
+
   if (isDev) {
     // In dev, clear the cache so edited CSS/JS is never served stale.
-    mainWindow.webContents.session.clearCache().finally(() => {
-      mainWindow?.loadURL('http://localhost:5173');
+    contents.session.clearCache().finally(() => {
+      if (!window.isDestroyed()) void window.loadURL(rendererURL);
     });
-    mainWindow.webContents.openDevTools();
-  } else if (app.isPackaged) {
-    // Packaged: renderer/dist is shipped via electron-builder extraResources.
-    mainWindow.loadFile(path.join(process.resourcesPath, 'renderer', 'dist', 'index.html'));
+    contents.openDevTools();
   } else {
-    // Unpackaged prod (e.g. E2E with ELECTRON_IS_DEV=0): use the dev tree layout.
-    mainWindow.loadFile(path.join(__dirname, '..', '..', '..', 'renderer', 'dist', 'index.html'));
+    void window.loadURL(rendererURL);
   }
 
   // Auto-update: one service for the app, re-attached to the current window.
@@ -227,17 +268,17 @@ function createWindow() {
 
 app.whenReady().then(() => {
   // Auto-update IPC (registered once; the service is created in createWindow).
-  ipcMain.handle('update-check', () => updateService?.check());
-  ipcMain.handle('update-download', () => updateService?.download());
-  ipcMain.handle('update-install', () => updateService?.installAndRestart());
-  ipcMain.handle('update-open-page', () => updateService?.openReleasesPage());
-  ipcMain.handle('update-simulate', (_e, status) => updateService?.simulate(status));
+  handleAppIPC('update-check', () => updateService?.check());
+  handleAppIPC('update-download', () => updateService?.download());
+  handleAppIPC('update-install', () => updateService?.installAndRestart());
+  handleAppIPC('update-open-page', () => updateService?.openReleasesPage());
+  handleAppIPC('update-simulate', (_e, status) => updateService?.simulate(status));
 
-  ipcMain.handle('theme-get', () => ({
+  handleAppIPC('theme-get', () => ({
     source: nativeTheme.themeSource as ThemeSource,
     resolved: resolvedTheme(),
   }));
-  ipcMain.handle('theme-set-source', (_e, source: unknown) => {
+  handleAppIPC('theme-set-source', (_e, source: unknown) => {
     const next: ThemeSource = isThemeSource(source) ? source : DEFAULT_SOURCE;
     nativeTheme.themeSource = next;
     try {
@@ -250,7 +291,7 @@ app.whenReady().then(() => {
     return payload;
   });
 
-  ipcMain.handle('check-engine-health', async () => {
+  handleAppIPC('check-engine-health', async () => {
     if (!engineManager || engineManager.getPort() === null) {
       return { success: false, error: 'Engine not started' };
     }
@@ -332,7 +373,7 @@ app.whenReady().then(() => {
     });
   }
 
-  ipcMain.handle('list-profiles', async () => {
+  handleAppIPC('list-profiles', async () => {
     try {
       const data = await requestEngine({ method: 'GET', path: '/profiles' });
       return { success: true, data };
@@ -341,7 +382,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('discover-databases', async () => {
+  handleAppIPC('discover-databases', async () => {
     try {
       const data = await requestEngine({ method: 'POST', path: '/database-discovery' });
       return { success: true, data };
@@ -350,7 +391,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('create-profile', async (event, profile, password) => {
+  handleAppIPC('create-profile', async (event, profile, password) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -363,7 +404,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('pick-ssh-file', async (_event, kind: unknown) => {
+  handleAppIPC('pick-ssh-file', async (_event, kind: unknown) => {
     if (kind !== 'identity' && kind !== 'known-hosts') return null;
     const result = await dialog.showOpenDialog({
       title: kind === 'identity' ? 'SSH 개인 키 선택' : 'SSH known_hosts 선택',
@@ -372,7 +413,7 @@ app.whenReady().then(() => {
     return result.canceled ? null : result.filePaths[0] ?? null;
   });
 
-  ipcMain.handle('pick-sqlite-file', async () => {
+  handleAppIPC('pick-sqlite-file', async () => {
     const result = await dialog.showOpenDialog({
       properties: ['openFile'],
       filters: [
@@ -384,7 +425,7 @@ app.whenReady().then(() => {
     return result.filePaths[0];
   });
 
-  ipcMain.handle('update-profile', async (event, profile, password) => {
+  handleAppIPC('update-profile', async (event, profile, password) => {
     try {
       const data = await requestEngine({ method: 'PUT', path: '/profiles', body: { profile, password } });
       return { success: true, data };
@@ -393,7 +434,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('delete-profile', async (event, id) => {
+  handleAppIPC('delete-profile', async (event, id) => {
     try {
       const data = await requestEngine({
         method: 'DELETE',
@@ -405,7 +446,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('disconnect-profile', async (event, id) => {
+  handleAppIPC('disconnect-profile', async (event, id) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -417,7 +458,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('test-connection', async (event, profile, password) => {
+  handleAppIPC('test-connection', async (event, profile, password) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -430,7 +471,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('list-databases', async (event, profileId) => {
+  handleAppIPC('list-databases', async (event, profileId) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -442,7 +483,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('list-tables', async (event, profileId, database) => {
+  handleAppIPC('list-tables', async (event, profileId, database) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -454,7 +495,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('describe-table', async (event, profileId, database, table) => {
+  handleAppIPC('describe-table', async (event, profileId, database, table) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -466,7 +507,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('get-table-ddl', async (event, profileId, database, table) => {
+  handleAppIPC('get-table-ddl', async (event, profileId, database, table) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -478,7 +519,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('list-foreign-keys', async (event, profileId, database, table) => {
+  handleAppIPC('list-foreign-keys', async (event, profileId, database, table) => {
     try {
       const data = await requestEngine({ method: 'GET', path: `/foreign-keys?profileId=${encodeURIComponent(profileId)}&database=${encodeURIComponent(database)}&table=${encodeURIComponent(table)}` });
       return { success: true, data };
@@ -487,7 +528,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('list-indexes', async (event, profileId, database, table) => {
+  handleAppIPC('list-indexes', async (event, profileId, database, table) => {
     try {
       const data = await requestEngine({ method: 'GET', path: `/indexes?profileId=${encodeURIComponent(profileId)}&database=${encodeURIComponent(database)}&table=${encodeURIComponent(table)}` });
       return { success: true, data };
@@ -496,7 +537,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('list-views', async (event, profileId, database) => {
+  handleAppIPC('list-views', async (event, profileId, database) => {
     try {
       const data = await requestEngine({ method: 'GET', path: `/views?profileId=${encodeURIComponent(profileId)}&database=${encodeURIComponent(database)}` });
       return { success: true, data };
@@ -504,7 +545,7 @@ app.whenReady().then(() => {
       return { success: false, error: err.message };
     }
   });
-  ipcMain.handle('get-view-ddl', async (event, profileId, database, view) => {
+  handleAppIPC('get-view-ddl', async (event, profileId, database, view) => {
     try {
       const data = await requestEngine({ method: 'GET', path: `/view-ddl?profileId=${encodeURIComponent(profileId)}&database=${encodeURIComponent(database)}&view=${encodeURIComponent(view)}` });
       return { success: true, data };
@@ -513,7 +554,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('get-schema-completion', async (event, profileId, database) => {
+  handleAppIPC('get-schema-completion', async (event, profileId, database) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -525,7 +566,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('get-schema-graph', async (event, profileId, database) => {
+  handleAppIPC('get-schema-graph', async (event, profileId, database) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -537,7 +578,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('analyze-query', async (_event, profileId, query, database) => {
+  handleAppIPC('analyze-query', async (_event, profileId, query, database) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -550,7 +591,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('execute-query-stream', async (event, queryId, profileId, query, options) => {
+  handleAppIPC('execute-query-stream', async (event, queryId, profileId, query, options) => {
     try {
       if (!engineManager || engineManager.getPort() === null) {
         throw new Error('Engine not started');
@@ -664,7 +705,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('query-session', async (_event, action, profileId, database, sessionId, readOnly, autoCommit) => {
+  handleAppIPC('query-session', async (_event, action, profileId, database, sessionId, readOnly, autoCommit) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -677,7 +718,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('agent-run', async (event, runId, profileId, messages, options) => {
+  handleAppIPC('agent-run', async (event, runId, profileId, messages, options) => {
     try {
       if (!engineManager || engineManager.getPort() === null) {
         throw new Error('Engine not started');
@@ -757,7 +798,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('generate-narration', async (event, runId, profileId, system, messages, options) => {
+  handleAppIPC('generate-narration', async (event, runId, profileId, system, messages, options) => {
     try {
       if (!engineManager || engineManager.getPort() === null) {
         throw new Error('Engine not started');
@@ -872,11 +913,11 @@ app.whenReady().then(() => {
     });
   }
 
-  ipcMain.handle('agent-key-status', (_event, provider: string) => engineKeyRequest('GET', provider));
-  ipcMain.handle('agent-key-set', (_event, provider: string, key: string) =>
+  handleAppIPC('agent-key-status', (_event, provider: string) => engineKeyRequest('GET', provider));
+  handleAppIPC('agent-key-set', (_event, provider: string, key: string) =>
     engineKeyRequest('POST', provider, { provider, key })
   );
-  ipcMain.handle('agent-key-clear', (_event, provider: string) => engineKeyRequest('DELETE', provider));
+  handleAppIPC('agent-key-clear', (_event, provider: string) => engineKeyRequest('DELETE', provider));
 
   // Subscription OAuth login (e.g. Claude Pro/Max). Tokens live in the keychain
   // via the engine; the renderer only triggers the flow and pastes the code.
@@ -926,27 +967,27 @@ app.whenReady().then(() => {
     });
   }
 
-  ipcMain.handle('agent-oauth-start', async (_event, provider: string) => {
+  handleAppIPC('agent-oauth-start', async (_event, provider: string) => {
     const res = await engineOAuthRequest('start', provider);
     if (res.success && res.data?.authorizeUrl) {
       void shell.openExternal(res.data.authorizeUrl as string);
     }
     return res;
   });
-  ipcMain.handle('agent-oauth-complete', (_event, provider: string, code: string) =>
+  handleAppIPC('agent-oauth-complete', (_event, provider: string, code: string) =>
     engineOAuthRequest('complete', provider, { provider, code })
   );
-  ipcMain.handle('agent-oauth-status', (_event, provider: string) => engineOAuthRequest('status', provider));
-  ipcMain.handle('agent-oauth-logout', (_event, provider: string) => engineOAuthRequest('logout', provider));
+  handleAppIPC('agent-oauth-status', (_event, provider: string) => engineOAuthRequest('status', provider));
+  handleAppIPC('agent-oauth-logout', (_event, provider: string) => engineOAuthRequest('logout', provider));
 
   // --- MCP server (expose connections to external AI clients) ---
-  ipcMain.handle('mcp-engine-path', () => binaryPath);
-  ipcMain.handle('mcp-detect-clients', () => detectClients());
-  ipcMain.handle('mcp-autoconnect', (_event, clientId: string) => {
+  handleAppIPC('mcp-engine-path', () => binaryPath);
+  handleAppIPC('mcp-detect-clients', () => detectClients());
+  handleAppIPC('mcp-autoconnect', (_event, clientId: string) => {
     const res = applyClient(clientId, 'rebase-databases', { command: binaryPath, args: ['-mcp', 'all'] });
     return res.ok ? { success: true, data: { path: res.path, backup: res.backup } } : { success: false, error: res.error };
   });
-  ipcMain.handle('mcp-set-settings', (_event, profileId: string, enabled: boolean, dataExposure: string, scope?: unknown, writeMode?: string, readTimeoutSeconds?: number) => {
+  handleAppIPC('mcp-set-settings', (_event, profileId: string, enabled: boolean, dataExposure: string, scope?: unknown, writeMode?: string, readTimeoutSeconds?: number) => {
     return new Promise((resolve) => {
       if (!engineManager || engineManager.getPort() === null) {
         resolve({ success: false, error: 'Engine not started' });
@@ -980,7 +1021,7 @@ app.whenReady().then(() => {
   });
 
   // --- MCP remote servers (managed by the engine, called by AI clients) ---
-  ipcMain.handle('mcp-servers-list', async (_e, workspaceId: string) => {
+  handleAppIPC('mcp-servers-list', async (_e, workspaceId: string) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -992,7 +1033,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-servers-save', async (_e, server: unknown) => {
+  handleAppIPC('mcp-servers-save', async (_e, server: unknown) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1005,7 +1046,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-servers-delete', async (_e, id: string) => {
+  handleAppIPC('mcp-servers-delete', async (_e, id: string) => {
     try {
       const data = await requestEngine({
         method: 'DELETE',
@@ -1017,7 +1058,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-servers-test', async (_e, payload: unknown) => {
+  handleAppIPC('mcp-servers-test', async (_e, payload: unknown) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1030,7 +1071,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-servers-call', async (_e, payload: unknown) => {
+  handleAppIPC('mcp-servers-call', async (_e, payload: unknown) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1043,7 +1084,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-activity-list', async (_e, filter?: { workspaceId?: string; profileId?: string; serverId?: string; limit?: number }) => {
+  handleAppIPC('mcp-activity-list', async (_e, filter?: { workspaceId?: string; profileId?: string; serverId?: string; limit?: number }) => {
     try {
       const params = new URLSearchParams();
       params.set('workspaceId', filter?.workspaceId || 'default');
@@ -1057,7 +1098,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-activity-get', async (_e, id: string, workspaceId?: string) => {
+  handleAppIPC('mcp-activity-get', async (_e, id: string, workspaceId?: string) => {
     try {
       const params = new URLSearchParams({ workspaceId: workspaceId || 'default', id });
       const data = await requestEngine({ method: 'GET', path: `/mcp/activity?${params.toString()}` });
@@ -1067,7 +1108,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-write-proposals-list', async (_e, profileId?: string, status?: string) => {
+  handleAppIPC('mcp-write-proposals-list', async (_e, profileId?: string, status?: string) => {
     try {
       const params = new URLSearchParams({ workspaceId: 'default' });
       if (profileId) params.set('profileId', profileId);
@@ -1079,7 +1120,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-write-proposal-action', async (_e, id: string, action: 'approve' | 'reject') => {
+  handleAppIPC('mcp-write-proposal-action', async (_e, id: string, action: 'approve' | 'reject') => {
     try {
       const data = await requestEngine({ method: 'POST', path: '/mcp/write-proposals', body: { id, action } });
       return { success: true, data };
@@ -1088,7 +1129,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-connection-proposals-list', async (_e, status?: string) => {
+  handleAppIPC('mcp-connection-proposals-list', async (_e, status?: string) => {
     try {
       const params = new URLSearchParams({ status: status || 'pending_approval' });
       const data = await requestEngine({ method: 'GET', path: `/mcp/connection-proposals?${params.toString()}` });
@@ -1098,7 +1139,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mcp-connection-proposal-action', async (_e, id: string, action: 'applied' | 'reject') => {
+  handleAppIPC('mcp-connection-proposal-action', async (_e, id: string, action: 'applied' | 'reject') => {
     try {
       const data = await requestEngine({ method: 'POST', path: '/mcp/connection-proposals', body: { id, action } });
       return { success: true, data };
@@ -1118,7 +1159,7 @@ app.whenReady().then(() => {
     return env;
   }
 
-  ipcMain.handle('agent-cli-status', async (_event, tool: string) => {
+  handleAppIPC('agent-cli-status', async (_event, tool: string) => {
     const cli = tool === 'codex' ? 'codex' : 'claude';
     const args = cli === 'codex' ? ['login', 'status'] : ['auth', 'status'];
     return new Promise((resolve) => {
@@ -1146,7 +1187,7 @@ app.whenReady().then(() => {
     });
   });
 
-  ipcMain.handle('agent-cli-login', async (_event, tool: string) => {
+  handleAppIPC('agent-cli-login', async (_event, tool: string) => {
     const cli = tool === 'codex' ? 'codex' : 'claude';
     const cmd = cli === 'codex' ? 'codex login' : 'claude auth login';
     try {
@@ -1164,7 +1205,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('agent-cancel', async (_event, runId) => {
+  handleAppIPC('agent-cancel', async (_event, runId) => {
     const req = activeStreams.get(runId);
     if (req) {
       req.destroy();
@@ -1173,7 +1214,7 @@ app.whenReady().then(() => {
     return { success: true };
   });
 
-  ipcMain.handle('execute-batch', async (event, profileId, statements) => {
+  handleAppIPC('execute-batch', async (event, profileId, statements) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1186,7 +1227,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('cancel-query', async (event, queryId) => {
+  handleAppIPC('cancel-query', async (event, queryId) => {
     // Tear down the local stream immediately. The engine derives the query
     // context from that request, so this is the reliable cancellation path even
     // when the separate cancellation endpoint is delayed by a long-running DB
@@ -1201,7 +1242,7 @@ app.whenReady().then(() => {
     return { success: true };
   });
 
-  ipcMain.handle('redis-scan', async (event, profileId, pattern, cursor, count) => {
+  handleAppIPC('redis-scan', async (event, profileId, pattern, cursor, count) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -1213,7 +1254,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('redis-value', async (event, profileId, key) => {
+  handleAppIPC('redis-value', async (event, profileId, key) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -1225,7 +1266,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('redis-set', async (event, profileId, key, value) => {
+  handleAppIPC('redis-set', async (event, profileId, key, value) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1238,7 +1279,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('redis-delete', async (event, profileId, key) => {
+  handleAppIPC('redis-delete', async (event, profileId, key) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1251,7 +1292,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('redis-expire', async (event, profileId, key, seconds) => {
+  handleAppIPC('redis-expire', async (event, profileId, key, seconds) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1264,7 +1305,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('redis-rename', async (event, profileId, key, newKey) => {
+  handleAppIPC('redis-rename', async (event, profileId, key, newKey) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1277,7 +1318,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('redis-command', async (event, profileId, args) => {
+  handleAppIPC('redis-command', async (event, profileId, args) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1290,7 +1331,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-databases', async (event, profileId) => {
+  handleAppIPC('mongo-databases', async (event, profileId) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1303,7 +1344,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-collections', async (event, profileId, database) => {
+  handleAppIPC('mongo-collections', async (event, profileId, database) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1316,7 +1357,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-find', async (event, profileId, database, collection, opts) => {
+  handleAppIPC('mongo-find', async (event, profileId, database, collection, opts) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1338,7 +1379,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-aggregate', async (event, profileId, database, collection, pipeline, limit) => {
+  handleAppIPC('mongo-aggregate', async (event, profileId, database, collection, pipeline, limit) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1351,7 +1392,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-count', async (event, profileId, database, collection, filter) => {
+  handleAppIPC('mongo-count', async (event, profileId, database, collection, filter) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1364,7 +1405,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-insert', async (event, profileId, database, collection, document) => {
+  handleAppIPC('mongo-insert', async (event, profileId, database, collection, document) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1377,7 +1418,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-replace', async (event, profileId, database, collection, id, document) => {
+  handleAppIPC('mongo-replace', async (event, profileId, database, collection, id, document) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1390,7 +1431,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-delete', async (event, profileId, database, collection, id) => {
+  handleAppIPC('mongo-delete', async (event, profileId, database, collection, id) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1403,7 +1444,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-indexes', async (event, profileId, database, collection) => {
+  handleAppIPC('mongo-indexes', async (event, profileId, database, collection) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1416,7 +1457,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-create-index', async (event, profileId, database, collection, keys, unique, name) => {
+  handleAppIPC('mongo-create-index', async (event, profileId, database, collection, keys, unique, name) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1429,7 +1470,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-drop-index', async (event, profileId, database, collection, name) => {
+  handleAppIPC('mongo-drop-index', async (event, profileId, database, collection, name) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1442,7 +1483,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('mongo-schema', async (event, profileId, database, collection, sampleSize) => {
+  handleAppIPC('mongo-schema', async (event, profileId, database, collection, sampleSize) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1455,7 +1496,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('list-saved-queries', async (event, workspaceId) => {
+  handleAppIPC('list-saved-queries', async (event, workspaceId) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -1467,7 +1508,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('save-query', async (event, savedQuery) => {
+  handleAppIPC('save-query', async (event, savedQuery) => {
     try {
       const data = await requestEngine({
         method: 'POST',
@@ -1480,7 +1521,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('delete-saved-query', async (event, id) => {
+  handleAppIPC('delete-saved-query', async (event, id) => {
     try {
       const data = await requestEngine({
         method: 'DELETE',
@@ -1492,26 +1533,26 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('list-templates', async (_e, workspaceId) => {
+  handleAppIPC('list-templates', async (_e, workspaceId) => {
     try {
       const data = await requestEngine({ method: 'GET', path: `/templates?workspaceId=${encodeURIComponent(workspaceId)}` });
       return { success: true, data };
     } catch (err: any) { return { success: false, error: err.message }; }
   });
-  ipcMain.handle('save-template', async (_e, template) => {
+  handleAppIPC('save-template', async (_e, template) => {
     try {
       const data = await requestEngine({ method: 'POST', path: '/templates', body: template });
       return { success: true, data };
     } catch (err: any) { return { success: false, error: err.message }; }
   });
-  ipcMain.handle('delete-template', async (_e, id) => {
+  handleAppIPC('delete-template', async (_e, id) => {
     try {
       const data = await requestEngine({ method: 'DELETE', path: `/templates?id=${encodeURIComponent(id)}` });
       return { success: true, data };
     } catch (err: any) { return { success: false, error: err.message }; }
   });
 
-  ipcMain.handle('list-query-history', async (event, workspaceId, profileId) => {
+  handleAppIPC('list-query-history', async (event, workspaceId, profileId) => {
     try {
       const data = await requestEngine({
         method: 'GET',
@@ -1523,7 +1564,7 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('add-query-history', async (event, history) => {
+  handleAppIPC('add-query-history', async (event, history) => {
     try {
       const data = await requestEngine({
         method: 'POST',

@@ -91,7 +91,7 @@ rebase/
 └── docs/            Architecture notes, ADRs, specs & plans
 ```
 
-- **Electron 28** desktop shell; the renderer talks to the engine only through a
+- **Electron 45** desktop shell; the renderer talks to the engine only through a
   preload IPC bridge.
 - **Go 1.25** engine exposes a localhost HTTP API and streams query rows (NDJSON).
   Drivers live behind ports — `SQLConnector` (MySQL/PostgreSQL/SQL Server/SQLite),
@@ -107,7 +107,8 @@ rebase/
 
 ## 🚀 Getting started
 
-**Prerequisites:** Node 20+ (via nvm), pnpm, Go 1.25+.
+**Prerequisites:** Node 24 LTS (via nvm), pnpm 8.15.9, Go 1.25+.
+Rebase desktop releases target macOS 13+ on Apple Silicon and Windows x64.
 
 ```bash
 pnpm install

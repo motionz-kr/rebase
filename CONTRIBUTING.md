@@ -14,7 +14,7 @@ docs            ADRs, specs, and implementation plans
 
 ## Prerequisites
 
-- **Node 20+** and **pnpm 8** (`corepack enable` or `npm i -g pnpm@8`)
+- **Node 24 LTS** and **pnpm 8.15.9** (`npm i -g pnpm@8.15.9`)
 - **Go 1.25+** (matches `go.mod`)
 - For integration/E2E tests: local **MySQL** and **PostgreSQL** (see `AGENTS.md`)
 

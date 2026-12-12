@@ -40,6 +40,7 @@
   "afterSign": "scripts/notarize-after-sign.cjs",
   "mac": {
     "category": "public.app-category.developer-tools",
+    "minimumSystemVersion": "13.0.0",
     "target": ["dmg", "zip"],
     "hardenedRuntime": true,
     "gatekeeperAssess": false,
@@ -49,7 +50,9 @@
   },
   "win": {
     "target": ["nsis", "zip"],
-    "publisherName": "Rebase"
+    "signtoolOptions": {
+      "publisherName": "Rebase"
+    }
   },
   "nsis": {
     "oneClick": false,

@@ -98,7 +98,8 @@ export const test = base.extend<Fixtures>({
   app: async ({ launchEnv }, use) => {
     const desktopRoot = path.resolve(__dirname, '..');
     const mainEntry = path.join(desktopRoot, 'dist', 'main', 'index.js');
-    const enginePath = path.join(desktopRoot, 'bin', 'app-engine');
+    const engineExecutable = process.platform === 'win32' ? 'app-engine.exe' : 'app-engine';
+    const enginePath = path.join(desktopRoot, 'bin', engineExecutable);
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-e2e-'));
     const app = await electron.launch({
       args: [mainEntry, `--user-data-dir=${userDataDir}`],
@@ -123,7 +124,15 @@ export const test = base.extend<Fixtures>({
         await new Promise<void>((resolve) => {
           const timeout = setTimeout(resolve, 2000);
           child.once('exit', () => { clearTimeout(timeout); resolve(); });
-          child.kill('SIGKILL');
+          // Playwright launches through cmd.exe on Windows. Killing only the
+          // shell leaves Electron holding locks in this test's profile.
+          if (process.platform === 'win32' && child.pid) {
+            execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              timeout: CMD_TIMEOUT_MS, stdio: 'ignore',
+            });
+          } else {
+            child.kill('SIGKILL');
+          }
         });
       }
     } catch {

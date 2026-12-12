@@ -1,9 +1,7 @@
 import { test, expect } from './fixtures';
 import { connectMySql, typeQuery } from './helpers';
 import { MYSQL, isPortOpen } from './dbProbe';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { Page } from '@playwright/test';
 
@@ -33,32 +31,29 @@ async function checkResults(win: Page) {
   }
 }
 
-test('SQLite displays CTE and quoted SQL results in Read-only, Write Auto and Manual', async ({ firstWindow: win }, testInfo) => {
+test('SQLite displays CTE and quoted SQL results in Read-only, Write Auto and Manual', async ({ app, firstWindow: win }, testInfo) => {
   test.setTimeout(120_000);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rebase-cte-'));
-  try {
-    const database = path.join(dir, 'cte.db');
-    execFileSync('sqlite3', [database, 'VACUUM;']);
-    await win.getByRole('button', { name: '새 연결', exact: true }).click();
-    const form = win.locator('.conn-form');
-    await form.locator('select').first().selectOption('sqlite');
-    await form.locator('label:text-is("Profile name") + input').fill('E2E CTE results');
-    await form.locator('label:text-is("Database file")').locator('..').locator('input').fill(database);
-    await form.locator('button[type="submit"]').click();
-    await win.locator('.conn-list .conn-row').filter({ hasText: 'E2E CTE results' }).click();
-    await expect(win.locator('.conn-panel .editor-toolbar')).toBeVisible();
-    await checkResults(win);
-    await win.getByTestId('query-mode-write').click();
-    await checkResults(win);
-    await win.getByTestId('tx-mode-manual').click();
-    await checkResults(win);
-    await typeQuery(win, queries[0].sql);
-    await win.locator('.editor-toolbar .btn-primary').click();
-    await expect(win.locator('.grid-body .grid-cell')).toHaveText(queries[0].values);
-    await win.screenshot({ path: testInfo.outputPath('cte-results.png') });
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  // The fixture removes this directory after the engine releases its SQLite handles.
+  const dir = await app.evaluate(({ app }) => app.getPath('userData'));
+  const database = path.join(dir, 'cte.db');
+  fs.writeFileSync(database, '');
+  await win.getByRole('button', { name: '새 연결', exact: true }).click();
+  const form = win.locator('.conn-form');
+  await form.locator('select').first().selectOption('sqlite');
+  await form.locator('label:text-is("Profile name") + input').fill('E2E CTE results');
+  await form.locator('label:text-is("Database file")').locator('..').locator('input').fill(database);
+  await form.locator('button[type="submit"]').click();
+  await win.locator('.conn-list .conn-row').filter({ hasText: 'E2E CTE results' }).click();
+  await expect(win.locator('.conn-panel .editor-toolbar')).toBeVisible();
+  await checkResults(win);
+  await win.getByTestId('query-mode-write').click();
+  await checkResults(win);
+  await win.getByTestId('tx-mode-manual').click();
+  await checkResults(win);
+  await typeQuery(win, queries[0].sql);
+  await win.locator('.editor-toolbar .btn-primary').click();
+  await expect(win.locator('.grid-body .grid-cell')).toHaveText(queries[0].values);
+  await win.screenshot({ path: testInfo.outputPath('cte-results.png') });
 });
 
 test('MySQL displays CTE results through the real query session', async ({ firstWindow: win }) => {

@@ -128,7 +128,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
           cache: pnpm
 
       - name: Set up Go
@@ -200,25 +200,28 @@ jobs:
           fi
           retry_builder "mac zip package" pnpm exec electron-builder --mac zip --publish never
 
-      # Smoke-test the packaged app: launch it and fail if the main process
-      # can't load a bundled module. This catches dependency-bundling regressions
-      # (e.g. a transitive dep missing from the asar) that a plain build does not.
+      # Smoke-test the packaged app and engine with an isolated profile. The app
+      # must remain alive and report the engine handshake.
       - name: Smoke-test the packaged app (mac)
         if: matrix.platform == 'mac'
         shell: bash
         run: |
           APP="apps/desktop/release/mac-arm64/Rebase.app/Contents/MacOS/Rebase"
-          "$APP" > /tmp/smoke.log 2>&1 &
+          QA_PROFILE="$(mktemp -d "$RUNNER_TEMP/rebase-smoke.XXXXXX")"
+          ENGINE_DB_PATH="$QA_PROFILE/metadata.db" "$APP" --user-data-dir="$QA_PROFILE" > "$QA_PROFILE/smoke.log" 2>&1 &
           PID=$!
+          cleanup_smoke() {
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+            rm -rf "$QA_PROFILE"
+          }
+          trap cleanup_smoke EXIT
           sleep 12
-          kill -9 "$PID" 2>/dev/null || true
-          echo "--- app log ---"
-          cat /tmp/smoke.log || true
-          if grep -q "Cannot find module" /tmp/smoke.log; then
-            echo "::error::Packaged app is missing a bundled module"
+          if ! kill -0 "$PID" 2>/dev/null || ! grep -q "Go engine started on port" "$QA_PROFILE/smoke.log"; then
+            echo "::error::Packaged app or engine did not start"
             exit 1
           fi
-          echo "Smoke test passed: no missing modules"
+          echo "Smoke test passed: app is running and the engine started"
 
       # Inject signing/notarization env only where it applies. CSC_LINK / CSC_KEY_PASSWORD
       # are generic (mac AND win) electron-builder vars; setting them to an EMPTY string
@@ -262,11 +265,10 @@ jobs:
           # Signing/notarization vars come from the "Prepare signing env" step
           # ($GITHUB_ENV), set on mac only — never as empty strings on Windows.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || inputs.release_tag }}
         shell: bash
-        # Publish the macOS DMG on a best-effort basis, then publish the zip last
-        # so latest-mac.yml points at the updater-compatible zip even if DMG
-        # creation remains flaky. Re-uploading an existing asset is safe because
-        # electron-builder's GitHub publisher replaces it.
+        # The macOS feed must point to the zip and carry the minimum Darwin
+        # version before existing clients can see it. Upload the feed last.
         run: |
           set -o pipefail
 
@@ -294,10 +296,21 @@ jobs:
           }
 
           if [ "${{ matrix.platform }}" = "mac" ]; then
-            if ! retry_builder "mac DMG publish" pnpm exec electron-builder --mac dmg --publish always; then
-              echo "::warning::macOS DMG publish failed; continuing with zip-only release"
+            shopt -s nullglob
+            mac_dmg_assets=()
+            if retry_builder "mac DMG build" pnpm exec electron-builder --mac dmg --publish never --config.directories.output=release/mac-dmg; then
+              mac_dmg_assets=(release/mac-dmg/*.dmg release/mac-dmg/*.dmg.blockmap)
+            else
+              echo "::warning::macOS DMG build failed; continuing with zip-only release"
             fi
-            retry_builder "mac zip publish" pnpm exec electron-builder --mac zip --publish always
+            retry_builder "mac zip build" pnpm exec electron-builder --mac zip --publish never --config.directories.output=release/mac-zip
+            mac_feed=release/mac-zip/latest-mac.yml
+            electron_major="$(node -p "require('electron/package.json').version.split('.')[0]")"
+            if (( electron_major >= 44 )); then
+              node scripts/prepare-mac-update.cjs "$mac_feed" "$RELEASE_TAG"
+            fi
+            gh release upload "$RELEASE_TAG" "${mac_dmg_assets[@]}" release/mac-zip/*.zip release/mac-zip/*.zip.blockmap --clobber
+            gh release upload "$RELEASE_TAG" "$mac_feed" --clobber
           else
             retry_builder "windows publish" pnpm exec electron-builder --win --publish always
           fi
