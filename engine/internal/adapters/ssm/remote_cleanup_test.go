@@ -154,7 +154,7 @@ func TestUnexpectedExitTerminatesRemoteSessionWithoutNextRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := m.entries[tunnelKey(ssmProfile())].session
-	_ = s.cmd.Process.Kill()
+	killTunnelProcess(t, s)
 	deadline := time.Now().Add(3 * time.Second)
 	for len(calls()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)

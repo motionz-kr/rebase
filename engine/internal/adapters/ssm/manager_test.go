@@ -40,6 +40,18 @@ func TestSSMProcessHelper(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	if gate := os.Getenv("REBASE_SSM_HELPER_EXITING_GATE"); gate != "" {
+		// Models AWS ending the session while the plugin process lingers.
+		go func() {
+			for {
+				if _, err := os.Stat(gate); err == nil {
+					fmt.Println("\nExiting session with sessionId: helper-session.")
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+	}
 	args := os.Args
 	var port int
 	for i, arg := range args {
@@ -193,6 +205,7 @@ func helperManager(t *testing.T) *Manager {
 		cmd.Env = append(os.Environ(), "REBASE_SSM_HELPER=1")
 		return cmd
 	}
+	m.supervisor = testSupervisor
 	t.Cleanup(m.Close)
 	return m
 }
@@ -230,7 +243,7 @@ func TestManagerCoalescesAndRestarts(t *testing.T) {
 		t.Fatal("concurrent requests must share a tunnel")
 	}
 	for _, e := range m.entries {
-		_ = e.session.cmd.Process.Kill()
+		killTunnelProcess(t, e.session)
 		<-e.session.done
 	}
 	ep, err := m.ResolveEndpoint(ctx, p)
@@ -281,10 +294,11 @@ func TestManagerStartupFailureIsSanitized(t *testing.T) {
 func TestStartupRequiresPluginReadiness(t *testing.T) {
 	m := helperManager(t)
 	factory := m.command
-	var cmd *exec.Cmd
+	var port int
 	m.command = func(name string, args ...string) *exec.Cmd {
-		cmd = factory(name, args...)
+		cmd := factory(name, args...)
 		cmd.Env = append(cmd.Env, "REBASE_SSM_HELPER_NO_READY=1")
+		port, _ = strconv.Atoi(cmd.Args[len(cmd.Args)-1])
 		return cmd
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
@@ -292,8 +306,10 @@ func TestStartupRequiresPluginReadiness(t *testing.T) {
 	if s, err := m.start(ctx, ssmProfile()); err == nil || s != nil {
 		t.Fatalf("unready tunnel returned: %v, %v", s, err)
 	}
-	if cmd.ProcessState == nil {
-		t.Fatal("timed-out startup did not wait for child exit")
+	// The tunnel process must be gone, not merely abandoned, when startup gives up.
+	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Fatalf("tunnel process still listens on %d after startup timed out", port)
 	}
 }
 
