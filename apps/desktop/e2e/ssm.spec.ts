@@ -9,6 +9,21 @@ import * as path from 'path';
 
 const IDLE_LOSS_MESSAGE = 'DB 연결이 끊겼습니다. 이 문장의 결과는 확인되지 않았습니다. 다시 실행하면 새 연결로 실행합니다.';
 
+// Returns the PID in a plugin PID file only if it is a plain integer > 1 and still names one of this fixture's
+// fake processes (its command line contains the fixture directory). Anything else must never be signalled.
+function ownedFixturePid(dir: string, value: string | number): number {
+  try {
+    const text = String(value).trim();
+    if (!/^[0-9]+$/.test(text)) return 0;
+    const pid = Number(text);
+    if (!Number.isSafeInteger(pid) || pid <= 1) return 0;
+    return execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).includes(dir) ? pid : 0;
+  } catch { return 0; }
+}
+function ownedPluginPid(dir: string, file: string): number {
+  try { return ownedFixturePid(dir, fs.readFileSync(file, 'utf8')); } catch { return 0; }
+}
+
 type TunnelRecord = { sessionId: string; pid: number; port: number; profile: string; region: string; host: string; documentName: string; parameterNames: string[] };
 type TerminationRecord = { sessionId: string; profile: string; region: string };
 type FakeSSM = { dir: string; log: string; env: Record<string, string>; records(): TunnelRecord[]; terminations(): TerminationRecord[]; activeSessions(): string[] };
@@ -24,6 +39,7 @@ const fs = require('fs');
 const args = process.argv.slice(2);
 const option = (name) => args[args.indexOf(name) + 1];
 const profile = args.includes('--profile') ? option('--profile') : '';
+const listener = process.env.REBASE_E2E_ROLE === 'listener';
 // Remote state survives tunnel SIGTERM/SIGKILL. Only an explicit API call clears it.
 if (args[0] === 'ssm' && args[1] === 'terminate-session') {
   const sessionId = option('--session-id');
@@ -53,11 +69,21 @@ if (documentName === 'AWS-StartPortForwardingSessionToRemoteHost') {
   if (JSON.stringify(Object.keys(params)) !== JSON.stringify(['localPortNumber'])) { console.error('InvalidParameters: document accepts localPortNumber only'); process.exit(1); }
   remotePort = Number(process.env.REBASE_E2E_CUSTOM_SSM_PORT); host = 'document.destination';
 } else process.exit(1);
-const sessionId = 'e2e-' + process.pid;
+const sessionId = process.env.REBASE_E2E_SESSION_ID || 'e2e-' + process.pid;
 const record = { sessionId, pid: process.pid, port, profile, region: option('--region'), host, documentName, parameterNames: Object.keys(params).sort() };
-fs.appendFileSync(process.env.REBASE_E2E_SSM_LOG, JSON.stringify(record) + '\n');
-fs.writeFileSync(require('path').join(process.env.REBASE_E2E_SSM_DIR, 'active-' + sessionId), JSON.stringify(record));
-console.log('\nStarting session with SessionId: ' + sessionId);
+if (!listener) {
+  fs.appendFileSync(process.env.REBASE_E2E_SSM_LOG, JSON.stringify(record) + '\n');
+  fs.writeFileSync(require('path').join(process.env.REBASE_E2E_SSM_DIR, 'active-' + sessionId), JSON.stringify(record));
+  console.log('\nStarting session with SessionId: ' + sessionId);
+}
+if (process.env.REBASE_E2E_SSM_PLUGIN === '1' && !listener) {
+  // Like the real CLI, hand the tunnel to a separate plugin process: it owns the listener,
+  // ignores SIGTERM and shares this process group. This CLI process only waits.
+  const plugin = require('child_process').spawn(process.execPath, [__filename, ...args], { env: { ...process.env, REBASE_E2E_ROLE: 'listener', REBASE_E2E_SESSION_ID: sessionId }, stdio: ['ignore', 'inherit', 'inherit'] });
+  fs.writeFileSync(require('path').join(process.env.REBASE_E2E_SSM_DIR, 'plugin-' + sessionId), String(plugin.pid));
+  setInterval(() => {}, 1000);
+  return;
+}
 if (profile === 'startup-failure') { console.error('failed to establish data channel secret-e2e-token'); process.exit(1); }
 const sockets = new Set();
 const server = net.createServer((client) => {
@@ -83,7 +109,8 @@ if (profile === 'blocked') {
 } else {
   listen();
 }
-process.on('SIGTERM', () => { for (const socket of sockets) socket.destroy(); server.close(() => process.exit(0)); });
+if (listener) process.on('SIGTERM', () => {});
+else process.on('SIGTERM', () => { for (const socket of sockets) socket.destroy(); server.close(() => process.exit(0)); });
 `);
     fs.chmodSync(path.join(dir, 'aws'), 0o755);
     fs.writeFileSync(path.join(dir, 'session-manager-plugin'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
@@ -95,7 +122,8 @@ process.on('SIGTERM', () => { for (const socket of sockets) socket.destroy(); se
       activeSessions: () => fs.readdirSync(dir).filter((name) => name.startsWith('active-')).map((name) => name.slice('active-'.length)).sort(),
     };
     try { await use(fake); } finally {
-      for (const record of fake.records()) { try { process.kill(record.pid, 'SIGKILL'); } catch {} }
+      for (const record of fake.records()) { const pid = ownedFixturePid(dir, record.pid); if (pid) { try { process.kill(pid, 'SIGKILL'); } catch {} } }
+      for (const name of fs.readdirSync(dir).filter((n) => n.startsWith('plugin-'))) { const pid = ownedPluginPid(dir, path.join(dir, name)); if (pid) { try { process.kill(pid, 'SIGKILL'); } catch {} } }
       fs.rmSync(dir, { recursive: true, force: true });
     }
   },
@@ -232,6 +260,105 @@ test('unified MCP preserves the MySQL 1129 block across tool calls', async ({ ap
     await stopMCP(child);
   }
   expect(fakeSSM.activeSessions()).toEqual([]);
+});
+
+test('SIGKILLed MCP engine leaves no tunnel process while another engine keeps its own', async ({ app, firstWindow: win, fakeSSM }) => {
+  test.skip(process.platform === 'win32', 'Engine-death cleanup is guaranteed on unix only');
+  const form = await fillSSM(win, 'blocked');
+  await form.locator('label:text-is("Username") + input').fill('e2e');
+  await form.locator('button[type="submit"]').click();
+  const row = win.locator('.conn-row').filter({ hasText: 'SSM E2E' });
+  await expect(row).toBeVisible();
+  const { data: profiles } = await win.evaluate(() => window.electronAPI.listProfiles());
+  const connectionId = profiles!.find((profile) => profile.name === 'SSM E2E')!.id!;
+  await row.locator('button[title="Edit profile"]').click();
+  await win.getByRole('button', { name: 'MCP', exact: true }).click();
+  await win.locator('.mcp-toggle input').check();
+  await expect.poll(async () => (await win.evaluate(() => window.electronAPI.listProfiles())).data!
+    .find((profile) => profile.id === connectionId)?.mcpEnabled).toBe(true);
+
+  const engine = await win.evaluate(() => window.electronAPI.mcpEnginePath());
+  const userDir = await app.evaluate(({ app }) => app.getPath('userData'));
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const groupOf = (pid: number) => execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+  const pluginPid = (sessionId: string) => ownedPluginPid(fakeSSM.dir, path.join(fakeSSM.dir, `plugin-${sessionId}`));
+  const engines: ChildProcessWithoutNullStreams[] = [];
+  const rpcs: ReturnType<typeof rpcClient>[] = [];
+  const outputs: Promise<string>[] = [];
+  const startEngine = async (id: number) => {
+    const child = spawn(engine, ['-db', path.join(userDir, 'metadata.db'), '-mcp', 'all'], { env: { ...process.env, ...fakeSSM.env, REBASE_E2E_SSM_PLUGIN: '1' }, stdio: 'pipe' });
+    child.stderr.on('data', () => undefined);
+    // Collect the whole stream until it closes, so late stray bytes cannot be missed.
+    outputs.push(new Promise((resolve) => {
+      let raw = '';
+      child.stdout.on('data', (chunk) => { raw += String(chunk); });
+      child.stdout.on('close', () => resolve(raw));
+    }));
+    engines.push(child);
+    const rpc = rpcClient(child);
+    rpcs.push(rpc);
+    expect((await rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: `ssm-kill-e2e-${id}`, version: '1' } })).error).toBeUndefined();
+    // The 1129 stand-in rejects the DB handshake, but the tunnel itself stays up and owned by this engine.
+    const response = await rpc(2, 'tools/call', { name: 'run_select', arguments: { connectionId, sql: 'SELECT 1' } });
+    expect(response.result.isError).toBe(true);
+  };
+  try {
+    await startEngine(1);
+    await startEngine(2);
+    const [killed, survivor] = fakeSSM.records();
+    expect(fakeSSM.records()).toHaveLength(2);
+    expect(killed.port).not.toBe(survivor.port);
+    const killedPlugin = pluginPid(killed.sessionId), survivorPlugin = pluginPid(survivor.sessionId);
+    expect(killedPlugin).toBeGreaterThan(1);
+    expect(survivorPlugin).toBeGreaterThan(1);
+    // The supervisor leads the group, so its PID is the group id.
+    const killedSupervisor = Number(groupOf(killed.pid)), survivorSupervisor = Number(groupOf(survivor.pid));
+    expect(new Set([killed.pid, killedPlugin, killedSupervisor]).size).toBe(3);
+    // CLI and its separate plugin share one process group (led by the engine's supervisor).
+    expect(groupOf(killedPlugin)).toBe(groupOf(killed.pid));
+    expect(groupOf(survivorPlugin)).toBe(groupOf(survivor.pid));
+    expect(groupOf(killed.pid)).not.toBe(groupOf(survivor.pid));
+    expect(await isPortOpen('127.0.0.1', killed.port)).toBe(true);
+    expect(await isPortOpen('127.0.0.1', survivor.port)).toBe(true);
+
+    engines[0].kill('SIGKILL');
+    // Check liveness before touching the port: a connection probe can itself make an
+    // orphaned stand-in exit (its output pipe is gone), which would hide a leak.
+    await expect.poll(() => alive(killed.pid)).toBe(false);
+    await expect.poll(() => alive(killedPlugin)).toBe(false);
+    await expect.poll(() => alive(killedSupervisor)).toBe(false);
+    expect(await isPortOpen('127.0.0.1', killed.port)).toBe(false);
+    // The other engine's tunnel, its AWS CLI and its plugin are untouched.
+    expect(await isPortOpen('127.0.0.1', survivor.port)).toBe(true);
+    expect(alive(survivor.pid)).toBe(true);
+    expect(alive(survivorPlugin)).toBe(true);
+    expect(alive(survivorSupervisor)).toBe(true);
+    // Only the local side is cleaned up; the remote session is left to AWS idle expiry.
+    expect(fakeSSM.activeSessions()).toEqual([killed.sessionId, survivor.sessionId].sort());
+    // The surviving engine still serves requests through its tunnel.
+    const again = await rpcs[1](3, 'tools/call', { name: 'run_select', arguments: { connectionId, sql: 'SELECT 1' } });
+    expect(again.result.isError).toBe(true);
+    expect(fakeSSM.records()).toHaveLength(2);
+    await stopMCP(engines[1]);
+    await expect.poll(() => alive(survivor.pid)).toBe(false);
+    await expect.poll(() => alive(survivorPlugin)).toBe(false);
+    await expect.poll(() => alive(survivorSupervisor)).toBe(false);
+  } finally {
+    for (const child of engines) {
+      if (child.exitCode === null && child.signalCode === null) await stopMCP(child).catch(() => undefined);
+    }
+  }
+  // AWS CLI and plugin output must never leak into the MCP JSON-RPC stream (including the killed engine's).
+  for (const raw of await Promise.all(outputs)) {
+    const lines = raw.split('\n').filter(Boolean);
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
+      const message = JSON.parse(line);
+      expect(message.jsonrpc, line).toBe('2.0');
+      expect('id' in message || 'method' in message, line).toBe(true);
+    }
+  }
+  expect(fakeSSM.activeSessions()).toEqual([fakeSSM.records()[0].sessionId]);
 });
 
 for (const db of [

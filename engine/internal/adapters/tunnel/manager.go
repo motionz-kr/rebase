@@ -4,6 +4,7 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/smlee/database-local-engine/engine/internal/adapters/cloudsql"
 	"github.com/smlee/database-local-engine/engine/internal/adapters/ssh"
@@ -62,4 +63,14 @@ func (m *Manager) CloseProfile(id string) {
 	m.ssh.CloseProfile(id)
 	m.cloudsql.CloseProfile(id)
 }
-func (m *Manager) Close() { m.ssm.Close(); m.ssh.Close(); m.cloudsql.Close() }
+
+// Close stops every transport at once. Engine shutdown has a fixed grace period
+// (SSM alone can use most of it), so the adapters share it instead of queueing.
+func (m *Manager) Close() {
+	var wg sync.WaitGroup
+	for _, r := range []route{m.ssm, m.ssh, m.cloudsql} {
+		wg.Add(1)
+		go func() { defer wg.Done(); r.Close() }()
+	}
+	wg.Wait()
+}

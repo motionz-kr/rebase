@@ -5,12 +5,14 @@ package ssm
 import (
 	"context"
 	"fmt"
+	"github.com/smlee/database-local-engine/engine/internal/adapters/procgroup"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -24,6 +26,9 @@ func TestSSMDescendantHelper(t *testing.T) {
 		return
 	}
 	if mode == "parent" {
+		if file := os.Getenv("REBASE_SSM_CLI_PID"); file != "" {
+			_ = os.WriteFile(file, []byte(strconv.Itoa(os.Getpid())), 0600)
+		}
 		exe, _ := os.Executable()
 		cmd := exec.Command(exe, "-test.run=^TestSSMDescendantHelper$", "--", os.Args[len(os.Args)-1])
 		cmd.Env = append(os.Environ(), "REBASE_SSM_DESCENDANT_MODE=child")
@@ -34,7 +39,8 @@ func TestSSMDescendantHelper(t *testing.T) {
 		_ = os.WriteFile(os.Getenv("REBASE_SSM_CHILD_PID"), []byte(strconv.Itoa(cmd.Process.Pid)), 0600)
 		for {
 			if _, err := os.Stat(os.Getenv("REBASE_SSM_PARENT_EXIT")); err == nil {
-				os.Exit(0)
+				code, _ := strconv.Atoi(os.Getenv("REBASE_SSM_PARENT_EXIT_CODE"))
+				os.Exit(code)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -44,7 +50,9 @@ func TestSSMDescendantHelper(t *testing.T) {
 	if err != nil {
 		os.Exit(1)
 	}
-	fmt.Println("Waiting for connections...")
+	if os.Getenv("REBASE_SSM_DESCENDANT_NO_READY") != "1" {
+		fmt.Println("Waiting for connections...")
+	}
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -54,25 +62,51 @@ func TestSSMDescendantHelper(t *testing.T) {
 	}
 }
 
+// descFiles are the rendezvous files of the CLI -> plugin stand-in pair.
+type descFiles struct{ exit, plugin, cli string }
+
+func newDescFiles(dir string) descFiles {
+	return descFiles{exit: filepath.Join(dir, "exit"), plugin: filepath.Join(dir, "plugin-pid"), cli: filepath.Join(dir, "cli-pid")}
+}
+
+func (f descFiles) env(mode string) []string {
+	return []string{"REBASE_SSM_DESCENDANT_MODE=" + mode, "REBASE_SSM_PARENT_EXIT=" + f.exit, "REBASE_SSM_CHILD_PID=" + f.plugin, "REBASE_SSM_CLI_PID=" + f.cli}
+}
+
 func descendantManager(t *testing.T, mode string) (*Manager, string) {
+	m, files := descendantManagerFiles(t, mode)
+	return m, files.exit
+}
+
+func descendantManagerFiles(t *testing.T, mode string) (*Manager, descFiles) {
 	t.Helper()
 	m := helperManager(t)
-	exitFile, pidFile := filepath.Join(t.TempDir(), "exit"), filepath.Join(t.TempDir(), "pid")
+	files := newDescFiles(t.TempDir())
 	factory := m.command
 	m.command = func(name string, args ...string) *exec.Cmd {
 		cmd := factory(name, args...)
 		cmd.Args[1] = "-test.run=^TestSSMDescendantHelper$"
-		cmd.Env = append(cmd.Env, "REBASE_SSM_DESCENDANT_MODE="+mode, "REBASE_SSM_PARENT_EXIT="+exitFile, "REBASE_SSM_CHILD_PID="+pidFile)
+		cmd.Env = append(cmd.Env, files.env(mode)...)
 		return cmd
 	}
-	// Runs even on the RED assertion, so the intentionally stubborn child never leaks.
+	// Runs even when an assertion fails, so the intentionally stubborn processes
+	// never leak. Only processes recorded by this test, and only if still ours.
 	t.Cleanup(func() {
-		if data, err := os.ReadFile(pidFile); err == nil {
-			pid, _ := strconv.Atoi(string(data))
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
+		m.Close()
+		killRecorded(files.plugin)
+		killRecorded(files.cli)
 	})
-	return m, exitFile
+	return m, files
+}
+
+// killRecorded force-stops a recorded stand-in, but only if the PID still names a
+// process of this test binary (never a recycled PID).
+func killRecorded(file string) {
+	if data, err := os.ReadFile(file); err == nil {
+		if pid, err := strconv.Atoi(string(data)); err == nil {
+			killOwned(pid)
+		}
+	}
 }
 
 func assertPortClosed(t *testing.T, port int) {
@@ -101,9 +135,11 @@ func TestCloseProfileKillsPluginAfterCLIExits(t *testing.T) {
 	if err = os.WriteFile(exitFile, []byte("exit"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// The supervisor reports the session as ended only after it has also cleaned
+	// up the plugin, which ignores SIGTERM and so costs one full grace period.
 	select {
 	case <-e.session.done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(6 * time.Second):
 		t.Fatal("CLI parent did not exit")
 	}
 	m.CloseProfile(ssmProfile().ID)
@@ -130,4 +166,169 @@ func TestCloseStopsMultipleStubbornSessionsConcurrently(t *testing.T) {
 	for _, port := range ports {
 		assertPortClosed(t, port)
 	}
+}
+
+// A stopped supervisor cannot see the control pipe close. The 2-second fallback must
+// then take down the whole group, including the CLI and its plugin.
+func TestCloseProfileForceKillsWholeGroupWhenSupervisorIsStopped(t *testing.T) {
+	m, files := descendantManagerFiles(t, "parent")
+	ep, err := m.ResolveEndpoint(context.Background(), ssmProfile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := m.entries[tunnelKey(ssmProfile())].session
+	cli, plugin := waitPID(t, files.cli), waitPID(t, files.plugin)
+	var forced atomic.Int32
+	s.killGroup = func(cmd *exec.Cmd) { forced.Add(1); procgroup.Kill(cmd) }
+	if err = syscall.Kill(s.cmd.Process.Pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	m.CloseProfile(ssmProfile().ID)
+	if elapsed := time.Since(started); elapsed < 1500*time.Millisecond || elapsed > 5*time.Second {
+		t.Errorf("fallback took %s, want about the 2-second supervisor budget", elapsed)
+	}
+	if s.alive() {
+		t.Fatal("stopped supervisor survived the fallback")
+	}
+	if forced.Load() != 1 {
+		t.Fatalf("fallback signalled the group %d times, want 1", forced.Load())
+	}
+	waitGone(t, cli)
+	waitGone(t, plugin)
+	assertPortClosed(t, ep.Port)
+}
+
+// The supervisor ends by itself right at the fallback boundary. Reaping and
+// signalling are mutually exclusive, so no signal may follow the reap.
+func TestFallbackDoesNotSignalAfterSupervisorWasReaped(t *testing.T) {
+	m, files := descendantManagerFiles(t, "parent")
+	if _, err := m.ResolveEndpoint(context.Background(), ssmProfile()); err != nil {
+		t.Fatal(err)
+	}
+	s := m.entries[tunnelKey(ssmProfile())].session
+	cli, plugin := waitPID(t, files.cli), waitPID(t, files.plugin)
+	var forced atomic.Int32
+	s.killGroup = func(cmd *exec.Cmd) { forced.Add(1); procgroup.Kill(cmd) }
+	pid := s.cmd.Process.Pid
+	s.beforeFallback = func() {
+		// Reached once the 2-second budget ran out with the supervisor stopped: let it
+		// finish on its own and wait until the engine has reaped it.
+		_ = syscall.Kill(pid, syscall.SIGCONT)
+		for deadline := time.Now().Add(5 * time.Second); !s.isReaped() && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		}
+	}
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	m.CloseProfile(ssmProfile().ID)
+	if !s.isReaped() {
+		t.Fatal("supervisor was never reaped")
+	}
+	if n := forced.Load(); n != 0 {
+		t.Fatalf("group was signalled %d times after the supervisor was reaped", n)
+	}
+	waitGone(t, cli)
+	waitGone(t, plugin)
+}
+
+func TestResolveEndpointReplacesTunnelAfterCLIExit(t *testing.T) {
+	m, files := descendantManagerFiles(t, "parent")
+	first, err := m.ResolveEndpoint(context.Background(), ssmProfile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := m.entries[tunnelKey(ssmProfile())].session
+	if err = os.WriteFile(files.exit, []byte("exit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The supervisor is still tearing the plugin down here: the endpoint is dying
+	// and must not be handed out again.
+	deadline := time.Now().Add(3 * time.Second)
+	for old.alive() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if old.alive() {
+		t.Fatal("session still considered usable after its CLI exited")
+	}
+	_ = os.Remove(files.exit)
+	second, err := m.ResolveEndpoint(context.Background(), ssmProfile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Port == first.Port {
+		t.Fatalf("dying tunnel on %d was reused", first.Port)
+	}
+	assertPortClosed(t, first.Port)
+}
+
+// AWS ends a session (TerminateSession, idle timeout) and the plugin says so; the
+// plugin may linger, but the tunnel must not be reused.
+func TestResolveEndpointReplacesTunnelAfterSessionExitingOutput(t *testing.T) {
+	m := helperManager(t)
+	gate := filepath.Join(t.TempDir(), "exiting")
+	factory := m.command
+	m.command = func(name string, args ...string) *exec.Cmd {
+		cmd := factory(name, args...)
+		cmd.Env = append(cmd.Env, "REBASE_SSM_HELPER_EXITING_GATE="+gate)
+		return cmd
+	}
+	first, err := m.ResolveEndpoint(context.Background(), ssmProfile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for m.entries[tunnelKey(ssmProfile())].session.alive() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err = os.Remove(gate); err != nil {
+		t.Fatal(err)
+	}
+	second, err := m.ResolveEndpoint(context.Background(), ssmProfile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Port == first.Port {
+		t.Fatal("tunnel whose session already exited was reused")
+	}
+	assertPortClosed(t, first.Port)
+}
+
+// A tunnel the plugin has already ended must still be cleaned up when the restart
+// limit refuses its replacement: the entry is gone from the map, so nothing else
+// would ever stop it.
+func TestEndedTunnelIsStoppedEvenWhenRestartIsRefused(t *testing.T) {
+	m := helperManager(t)
+	gate := filepath.Join(t.TempDir(), "exiting")
+	factory := m.command
+	m.command = func(name string, args ...string) *exec.Cmd {
+		cmd := factory(name, args...)
+		cmd.Env = append(cmd.Env, "REBASE_SSM_HELPER_EXITING_GATE="+gate)
+		return cmd
+	}
+	victim, err := m.ResolveEndpoint(context.Background(), ssmProfile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use up the route's start allowance (five per minute) with short-lived profiles.
+	for i := 0; i < 4; i++ {
+		p := ssmProfile()
+		p.ID = fmt.Sprintf("filler-%d", i)
+		if _, err = m.ResolveEndpoint(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		m.CloseProfile(p.ID)
+	}
+	if err = os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); m.entries[tunnelKey(ssmProfile())].session.alive() && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+	}
+	if _, err = m.ResolveEndpoint(context.Background(), ssmProfile()); err == nil {
+		t.Fatal("expected the restart limit to refuse a new tunnel")
+	}
+	assertPortClosed(t, victim.Port)
 }

@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/smlee/database-local-engine/engine/internal/domain"
 	"github.com/smlee/database-local-engine/engine/internal/ports"
@@ -65,5 +66,24 @@ func TestResolveWithoutIDClosesNothing(t *testing.T) {
 	}
 	if len(ssm.closed)+len(ssh.closed)+len(csql.closed) != 0 {
 		t.Fatal("unsaved test routes must not close anything")
+	}
+}
+
+type slowRoute struct {
+	fakeRoute
+	delay time.Duration
+}
+
+func (s *slowRoute) Close() { time.Sleep(s.delay) }
+
+// Engine shutdown has one fixed grace period; adapters must clean up side by side
+// so a slow SSM teardown does not consume the SSH and Cloud SQL share of it.
+func TestCloseStopsAllRoutesConcurrently(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	m := &Manager{ssm: &slowRoute{delay: delay}, ssh: &slowRoute{delay: delay}, cloudsql: &slowRoute{delay: delay}}
+	started := time.Now()
+	m.Close()
+	if elapsed := time.Since(started); elapsed >= 2*delay {
+		t.Fatalf("Close took %s; routes were closed one after another", elapsed)
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/smlee/database-local-engine/engine/internal/adapters/postgres"
 	"github.com/smlee/database-local-engine/engine/internal/adapters/sqlite"
 	"github.com/smlee/database-local-engine/engine/internal/adapters/sqlserver"
+	"github.com/smlee/database-local-engine/engine/internal/adapters/ssm"
 	"github.com/smlee/database-local-engine/engine/internal/adapters/tunnel"
 	"github.com/smlee/database-local-engine/engine/internal/agent"
 	"github.com/smlee/database-local-engine/engine/internal/application"
@@ -52,6 +53,12 @@ func corsGuard(next http.Handler) http.Handler {
 }
 
 func main() {
+	// Supervisor mode must be decided before anything else runs: it is the engine
+	// binary re-executed to watch one AWS CLI and must not open the database, the
+	// Keychain or any server. The ssm package validates the rest of the invocation.
+	if ssm.IsSupervisorInvocation(os.Args) {
+		os.Exit(ssm.RunSupervisor(os.Args))
+	}
 	token := flag.String("token", "", "launch token for API authentication")
 	handshakePath := flag.String("handshake", "", "file path to write handshake information")
 	dbPath := flag.String("db", "", "SQLite database file path")
