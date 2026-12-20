@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.40.7](https://github.com/motionz-kr/rebase/compare/v0.40.6...v0.40.7) (2026-12-20)
+
+
+### Bug Fixes
+
+* **ssm:** 엔진이 강제 종료돼도 SSM 터널 프로세스가 남지 않게 감시 ([958d097](https://github.com/motionz-kr/rebase/commit/958d097e655555b34b10026a9594e2d430e81bc6))
+* **ssm:** 엔진이 강제 종료돼도 SSM 터널 프로세스가 남지 않게 감시 ([505b61f](https://github.com/motionz-kr/rebase/commit/505b61fcb71c484b974217754fa0b48d96227174))
+
 ## [0.40.6](https://github.com/motionz-kr/rebase/compare/v0.40.5...v0.40.6) (2026-12-12)
 
 **macOS 사용자는 업데이트 전에 확인해 주세요.** 이번 버전은 Apple Silicon Mac에서 macOS 13 이상이 필요합니다. macOS 12에서는 새 버전이 자동으로 제공되지 않습니다.
