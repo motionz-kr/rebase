@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.40.7](https://github.com/motionz-kr/rebase/compare/v0.40.6...v0.40.7) (2026-12-20)
+
+### Bug Fixes
+
+* macOS·Linux에서 Rebase 엔진이 강제 종료되거나 비정상 종료돼도, 그 엔진이 연 AWS SSM 터널 프로세스(AWS CLI·session-manager-plugin)가 남지 않도록 수정했습니다. AWS가 세션을 끝낸 터널은 다시 쓰지 않고 새로 엽니다. ([#253](https://github.com/motionz-kr/rebase/pull/253))
+
 ## [0.40.6](https://github.com/motionz-kr/rebase/compare/v0.40.5...v0.40.6) (2026-12-12)
 
 **macOS 사용자는 업데이트 전에 확인해 주세요.** 이번 버전은 Apple Silicon Mac에서 macOS 13 이상이 필요합니다. macOS 12에서는 새 버전이 자동으로 제공되지 않습니다.
