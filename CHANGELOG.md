@@ -2,11 +2,9 @@
 
 ## [0.40.7](https://github.com/motionz-kr/rebase/compare/v0.40.6...v0.40.7) (2026-12-20)
 
-
 ### Bug Fixes
 
-* **ssm:** 엔진이 강제 종료돼도 SSM 터널 프로세스가 남지 않게 감시 ([958d097](https://github.com/motionz-kr/rebase/commit/958d097e655555b34b10026a9594e2d430e81bc6))
-* **ssm:** 엔진이 강제 종료돼도 SSM 터널 프로세스가 남지 않게 감시 ([505b61f](https://github.com/motionz-kr/rebase/commit/505b61fcb71c484b974217754fa0b48d96227174))
+* macOS·Linux에서 Rebase 엔진이 강제 종료되거나 비정상 종료돼도, 그 엔진이 연 AWS SSM 터널 프로세스(AWS CLI·session-manager-plugin)가 남지 않도록 수정했습니다. AWS가 세션을 끝낸 터널은 다시 쓰지 않고 새로 엽니다. ([#253](https://github.com/motionz-kr/rebase/pull/253))
 
 ## [0.40.6](https://github.com/motionz-kr/rebase/compare/v0.40.5...v0.40.6) (2026-12-12)
 
