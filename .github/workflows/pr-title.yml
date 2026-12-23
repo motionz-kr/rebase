@@ -22,7 +22,7 @@ jobs:
 
       - name: Comment on invalid title
         if: always() && steps.lint.outputs.error_message != null
-        uses: marocchino/sticky-pull-request-comment@v3
+        uses: marocchino/sticky-pull-request-comment@v4
         with:
           header: pr-title-lint
           message: |
@@ -35,7 +35,7 @@ jobs:
 
       - name: Clear comment when fixed
         if: steps.lint.outputs.error_message == null
-        uses: marocchino/sticky-pull-request-comment@v3
+        uses: marocchino/sticky-pull-request-comment@v4
         with:
           header: pr-title-lint
           delete: true
